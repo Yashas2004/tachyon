@@ -30,6 +30,8 @@ option(TACHYON_WERROR "Treat compiler warnings as errors" OFF)
 option(TACHYON_BUILD_TESTS "Build the GoogleTest suite" ON)
 
 include(CompilerWarnings)
+# Must come before any target or dependency is defined: see the module.
+include(Sanitizers)
 
 # -march=native lets the compiler use every ISA extension of the build host
 # (AVX2, BMI2, LZCNT/TZCNT, ...). For an order book that matters: bit scans
