@@ -22,7 +22,8 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "TACHYON_NATIVE_ARCH": "ON"
+        "TACHYON_NATIVE_ARCH": "ON",
+        "TACHYON_BUILD_BENCHMARKS": "ON"
       }
     },
     {
@@ -32,7 +33,8 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "TACHYON_SANITIZER": "asan-ubsan"
+        "TACHYON_SANITIZER": "asan-ubsan",
+        "TACHYON_BUILD_BENCHMARKS": "OFF"
       }
     },
     {
@@ -44,7 +46,8 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_COMPILER": "clang",
         "CMAKE_CXX_COMPILER": "clang++",
-        "TACHYON_SANITIZER": "tsan"
+        "TACHYON_SANITIZER": "tsan",
+        "TACHYON_BUILD_BENCHMARKS": "OFF"
       }
     }
   ],

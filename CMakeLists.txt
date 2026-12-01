@@ -28,6 +28,9 @@ endif()
 option(TACHYON_NATIVE_ARCH "Compile with -march=native" OFF)
 option(TACHYON_WERROR "Treat compiler warnings as errors" OFF)
 option(TACHYON_BUILD_TESTS "Build the GoogleTest suite" ON)
+# Benchmark numbers only mean something in an optimized, uninstrumented
+# build. The sanitizer presets turn this off.
+option(TACHYON_BUILD_BENCHMARKS "Build the Google Benchmark suite" ON)
 
 include(CompilerWarnings)
 # Must come before any target or dependency is defined: see the module.
@@ -59,4 +62,8 @@ tachyon_set_warnings(tachyon)
 if(TACHYON_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(TACHYON_BUILD_BENCHMARKS)
+    add_subdirectory(bench)
 endif()
