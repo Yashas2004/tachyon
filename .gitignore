@@ -1,0 +1,22 @@
+# Build trees (CMake presets put everything under build/<preset>)
+build/
+out/
+cmake-build-*/
+Testing/
+
+# Generated / per-user CMake files
+compile_commands.json
+CMakeUserPresets.json
+
+# Tooling caches (clangd index, etc.)
+.cache/
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Profiling artifacts
+perf.data*

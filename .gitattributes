@@ -1,0 +1,4 @@
+# Normalize all text files to LF in the repo and in the working tree.
+# The tree is edited on Windows but built inside WSL; CRLF would break
+# shell scripts and produce noisy diffs, so force LF everywhere.
+* text=auto eol=lf
