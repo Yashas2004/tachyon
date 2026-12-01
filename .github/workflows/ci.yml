@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch or PR makes the older run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.preset }} / ${{ matrix.cxx }}
+    runs-on: ubuntu-24.04
+    strategy:
+      # Let every configuration finish so one failure doesn't hide another.
+      fail-fast: false
+      matrix:
+        include:
+          # Release on both compilers: they warn about and optimize
+          # different things, and benchmarks will be compared across them.
+          - preset: release
+            cc: gcc
+            cxx: g++
+          - preset: release
+            cc: clang
+            cxx: clang++
+          - preset: debug
+            cc: clang
+            cxx: clang++
+          # The tsan preset pins clang itself (see cmake/Sanitizers.cmake).
+          # It's listed here only so the job name is accurate.
+          - preset: tsan
+            cc: clang
+            cxx: clang++
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      # Sanitizers map shadow memory at fixed addresses. With the kernel's
+      # high-entropy ASLR (mmap_rnd_bits=32) those ranges can collide with
+      # randomized mappings and the runtime aborts. 28 bits is the
+      # long-standing default and is compatible with every sanitizer.
+      - name: Reduce ASLR entropy for sanitizers
+        if: matrix.preset != 'release'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: cmake --preset ${{ matrix.preset }} -DTACHYON_WERROR=ON
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}
+
+      # Proves the benchmark binary runs. Shared CI runners are far too noisy
+      # for the numbers to mean anything, so they are not checked.
+      - name: Benchmark smoke run
+        if: matrix.preset == 'release'
+        run: ./build/release/bench/tachyon_bench --benchmark_min_time=0.01s
