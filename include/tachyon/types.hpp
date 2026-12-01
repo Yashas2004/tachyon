@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstdint>
+
+namespace tachyon {
+
+// Prices are integer ticks. Floating point is never used for prices or
+// quantities: binary floating point cannot represent most decimal prices
+// exactly, and an order book must compare prices exactly (a bid and an ask at
+// the same price must cross). Tick size and decimal conversion live outside
+// the engine.
+using Price = std::int64_t;
+
+// Remaining quantity of a single order. 32 bits keeps Order small (see
+// order.hpp) and covers any realistic single-order size.
+using Qty = std::uint32_t;
+
+// Sum of many orders' quantities, e.g. a price level's total. A sum of 32-bit
+// quantities can exceed 32 bits; a 64-bit sum cannot overflow for any
+// realistic number of orders.
+using TotalQty = std::uint64_t;
+
+// Order ids are dense and assigned by our own gateway, so the book can use
+// them directly as indices into a pre-sized lookup table (see OrderBook).
+using OrderId = std::uint64_t;
+
+enum class Side : std::uint8_t { Buy, Sell };
+
+[[nodiscard]] constexpr Side opposite(Side side) noexcept {
+    if (side == Side::Buy) {
+        return Side::Sell;
+    }
+    return Side::Buy;
+}
+
+// Result of every order book operation. Errors are returned as values, never
+// thrown: an exception on the hot path costs an unpredictable, very slow
+// unwind, and the possibility of one constrains how the compiler can optimize
+// the matching loop.
+enum class Status : std::uint8_t {
+    Ok,
+    ZeroQuantity,       // order qty, or the amount to reduce by, was 0
+    PriceOutOfRange,    // limit price outside [min_price, max_price]
+    OrderIdOutOfRange,  // id >= max_orders: it has no slot in the lookup table
+    DuplicateOrderId,   // id belongs to an order that is still live
+    UnknownOrderId,     // cancel or reduce of an id that is not live
+};
+
+}  // namespace tachyon
