@@ -27,6 +27,7 @@ endif()
 
 option(TACHYON_NATIVE_ARCH "Compile with -march=native" OFF)
 option(TACHYON_WERROR "Treat compiler warnings as errors" OFF)
+option(TACHYON_BUILD_TESTS "Build the GoogleTest suite" ON)
 
 include(CompilerWarnings)
 
@@ -52,3 +53,8 @@ target_include_directories(tachyon PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_definitions(tachyon PRIVATE
     TACHYON_VERSION_STRING="${PROJECT_VERSION}")
 tachyon_set_warnings(tachyon)
+
+if(TACHYON_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
