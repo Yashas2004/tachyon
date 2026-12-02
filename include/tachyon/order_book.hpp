@@ -2,6 +2,7 @@
 
 #include "tachyon/events.hpp"
 #include "tachyon/order.hpp"
+#include "tachyon/order_id_map.hpp"
 #include "tachyon/order_pool.hpp"
 #include "tachyon/price_level.hpp"
 #include "tachyon/types.hpp"
@@ -20,7 +21,7 @@ namespace tachyon {
 struct BookConfig {
     Price min_price = 0;         // lowest accepted price, in ticks
     Price max_price = 0;         // highest accepted price, in ticks
-    std::size_t max_orders = 0;  // order ids must be in [0, max_orders)
+    std::size_t max_orders = 0;  // most orders that can rest at once
 };
 
 // Upper bound on price levels per side.
@@ -53,7 +54,7 @@ public:
           min_price_(config.min_price),
           max_price_(config.max_price),
           num_levels_(checked_level_count(config)),
-          by_id_(config.max_orders, nullptr),
+          by_id_(checked_max_orders(config)),
           pool_(config.max_orders) {
         for (std::vector<PriceLevel>& ladder : ladders_) {
             ladder.assign(static_cast<std::size_t>(num_levels_), PriceLevel{});
@@ -73,15 +74,29 @@ public:
     // any remainder rests at `price` behind the orders already there.
     //
     // Checked in this order: ZeroQuantity, PriceOutOfRange,
-    // OrderIdOutOfRange, DuplicateOrderId.
+    // DuplicateOrderId, BookFull.
+    //
+    // BookFull: only an order that might need to rest needs a free slot.
+    // If the pool is full, an order that does not cross the opposite best
+    // would rest in full, so it is rejected. An order that does cross is
+    // accepted even when the pool is full, because if any of it is left to
+    // rest after matching, a slot is guaranteed to be free by then:
+    //   - it crosses, so it trades with at least one maker;
+    //   - a remainder means it consumed every maker it reached in full (it
+    //     only stops early on a maker once its own quantity is exhausted);
+    //   - each fully filled maker released its slot.
+    // So at least one slot was freed before rest() runs (asserted there).
+    // The check needs no lookahead: one comparison against the best price.
     [[nodiscard]] Status add_limit(OrderId id, Side side, Price price, Qty qty) noexcept {
         Status status = Status::Ok;
         if (qty == 0) {
             status = Status::ZeroQuantity;
         } else if (price < min_price_ || price > max_price_) {
             status = Status::PriceOutOfRange;
-        } else {
-            status = check_new_id(id);
+        } else if (by_id_.find(id) != nullptr) {
+            status = Status::DuplicateOrderId;
+        } else if (pool_.full() && !crosses_best(side, to_index(price))) {
+            status = Status::BookFull;
         }
         if (status != Status::Ok) {
             sink_.on_event(Event::rejected(id, status, side, price, qty));
@@ -102,15 +117,16 @@ public:
     // a market order on an empty book produces Accepted followed by
     // Cancelled. Its events carry order_type = Market (see Event).
     //
-    // Checked in this order: ZeroQuantity, OrderIdOutOfRange,
-    // DuplicateOrderId. Even though a market order never rests, its id must
-    // not clash with a live order, or fill events would be ambiguous.
+    // Checked in this order: ZeroQuantity, DuplicateOrderId. Even though a
+    // market order never rests, its id must not clash with a live order, or
+    // fill events would be ambiguous. It never needs a pool slot, so it is
+    // never rejected with BookFull.
     [[nodiscard]] Status add_market(OrderId id, Side side, Qty qty) noexcept {
         Status status = Status::Ok;
         if (qty == 0) {
             status = Status::ZeroQuantity;
-        } else {
-            status = check_new_id(id);
+        } else if (by_id_.find(id) != nullptr) {
+            status = Status::DuplicateOrderId;
         }
         if (status != Status::Ok) {
             sink_.on_event(Event::rejected_market(id, status, side, qty));
@@ -187,17 +203,12 @@ public:
     }
 
     // The live order with this id, or nullptr if there is none.
-    [[nodiscard]] const Order* find(OrderId id) const noexcept {
-        if (id >= by_id_.size()) {
-            return nullptr;
-        }
-        return by_id_[id];
-    }
+    [[nodiscard]] const Order* find(OrderId id) const noexcept { return by_id_.find(id); }
 
     [[nodiscard]] std::size_t live_orders() const noexcept { return live_orders_; }
     [[nodiscard]] Price min_price() const noexcept { return min_price_; }
     [[nodiscard]] Price max_price() const noexcept { return max_price_; }
-    [[nodiscard]] std::size_t max_orders() const noexcept { return by_id_.size(); }
+    [[nodiscard]] std::size_t max_orders() const noexcept { return pool_.capacity(); }
 
 private:
     // Sentinel level index meaning "this side of the book is empty".
@@ -216,10 +227,14 @@ private:
         if (span >= kMaxPriceLevels) {
             throw std::invalid_argument("BookConfig: price range exceeds kMaxPriceLevels");
         }
+        return static_cast<std::int64_t>(span + 1);
+    }
+
+    static std::size_t checked_max_orders(const BookConfig& config) {
         if (config.max_orders == 0) {
             throw std::invalid_argument("BookConfig: max_orders must be positive");
         }
-        return static_cast<std::int64_t>(span + 1);
+        return config.max_orders;
     }
 
     // ---- Index helpers. Level index = price - min_price, in [0, num_levels_).
@@ -274,22 +289,14 @@ private:
         return index < current;
     }
 
-    [[nodiscard]] Order* find_live(OrderId id) noexcept {
-        if (id >= by_id_.size()) {
-            return nullptr;
-        }
-        return by_id_[id];
+    // True if an incoming order on `taker_side` limited at `limit_index`
+    // would trade with the current opposite best.
+    [[nodiscard]] bool crosses_best(Side taker_side, std::int64_t limit_index) const noexcept {
+        const std::int64_t best_index = best(opposite(taker_side));
+        return best_index != kNoLevel && crosses(taker_side, best_index, limit_index);
     }
 
-    [[nodiscard]] Status check_new_id(OrderId id) const noexcept {
-        if (id >= by_id_.size()) {
-            return Status::OrderIdOutOfRange;
-        }
-        if (by_id_[id] != nullptr) {
-            return Status::DuplicateOrderId;
-        }
-        return Status::Ok;
-    }
+    [[nodiscard]] Order* find_live(OrderId id) noexcept { return by_id_.find(id); }
 
     // ---- Matching ----
 
@@ -331,9 +338,9 @@ private:
 
     // Places the unfilled remainder of an order at the back of its level.
     void rest(OrderId id, Side side, std::int64_t index, Qty qty) noexcept {
-        // Storage comes from the pool, independent of the id. While ids are
-        // dense and below max_orders the pool has a slot for every live id,
-        // so it cannot run out here.
+        // Storage comes from the pool, independent of the id. add_limit's
+        // BookFull check guarantees a free slot here (see the argument
+        // there).
         Order* slot = pool_.acquire();
         assert(slot != nullptr);
         Order& order = *slot;
@@ -352,7 +359,10 @@ private:
             }
         }
         level.push_back(order);
-        by_id_[id] = &order;
+        // Cannot fail: add_limit checked the id is not live, and the map
+        // has room for every order the pool can hold.
+        [[maybe_unused]] const bool inserted = by_id_.insert(id, &order);
+        assert(inserted);
         ++live_orders_;
     }
 
@@ -372,7 +382,8 @@ private:
     // returns its slot to the pool. Its id can be reused from now on. The
     // order must already be unlinked from its level.
     void release(Order& order) noexcept {
-        by_id_[order.id] = nullptr;
+        [[maybe_unused]] const bool erased = by_id_.erase(order.id);
+        assert(erased);
         --live_orders_;
         pool_.release(order);
     }
@@ -436,9 +447,9 @@ private:
     std::array<std::int64_t, 2> best_{kNoLevel, kNoLevel};
     std::array<std::size_t, 2> nonempty_levels_{0, 0};
 
-    // id -> live order, nullptr when the id is not live. Pre-sized, so cancel
-    // and reduce look an order up in O(1) without hashing.
-    std::vector<Order*> by_id_;
+    // id -> live (resting) order, for cancel, reduce and duplicate checks.
+    // Pre-sized for max_orders entries, so it never allocates or rehashes.
+    OrderIdMap<> by_id_;
     // Storage for every resting order: max_orders slots, allocated up front.
     OrderPool pool_;
     std::size_t live_orders_ = 0;

@@ -34,16 +34,20 @@ public:
     ReferenceBook(Price min_price, Price max_price, std::size_t max_orders)
         : min_price_(min_price), max_price_(max_price), max_orders_(max_orders) {}
 
+    // BookFull rule: with max_orders orders resting, a limit order is
+    // refused unless it crosses the opposite best (a crossing order frees a
+    // slot before it could ever need one).
+
     Status add_limit(OrderId id, Side side, Price price, Qty qty) {
         Status status = Status::Ok;
         if (qty == 0) {
             status = Status::ZeroQuantity;
         } else if (price < min_price_ || price > max_price_) {
             status = Status::PriceOutOfRange;
-        } else if (id >= max_orders_) {
-            status = Status::OrderIdOutOfRange;
         } else if (is_live(id)) {
             status = Status::DuplicateOrderId;
+        } else if (live_orders() >= max_orders_ && !crosses_opposite_best(side, price)) {
+            status = Status::BookFull;
         }
         if (status != Status::Ok) {
             events.push_back(Event::rejected(id, status, side, price, qty));
@@ -66,8 +70,6 @@ public:
         Status status = Status::Ok;
         if (qty == 0) {
             status = Status::ZeroQuantity;
-        } else if (id >= max_orders_) {
-            status = Status::OrderIdOutOfRange;
         } else if (is_live(id)) {
             status = Status::DuplicateOrderId;
         }
@@ -210,6 +212,13 @@ private:
             return maker_price <= limit;
         }
         return maker_price >= limit;
+    }
+
+    bool crosses_opposite_best(Side side, Price price) const {
+        if (side == Side::Buy) {
+            return !asks.empty() && crosses(side, asks.begin()->first, price);
+        }
+        return !bids.empty() && crosses(side, bids.begin()->first, price);
     }
 
     // Trades against the best levels of `levels` (the opposite side) until

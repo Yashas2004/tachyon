@@ -381,17 +381,6 @@ TEST_F(OrderBookTest, RejectsExtremePrices) {
     EXPECT_EQ(book.add_limit(1, Side::Sell, kHighest, 1), Status::PriceOutOfRange);
 }
 
-TEST_F(OrderBookTest, RejectsOrderIdOutOfRange) {
-    EXPECT_EQ(book.add_limit(kMaxOrders, Side::Buy, 150, 10), Status::OrderIdOutOfRange);
-    EXPECT_EQ(book.add_market(kMaxOrders + 1, Side::Buy, 10), Status::OrderIdOutOfRange);
-
-    EXPECT_EQ(sink.take(),
-              (Events{Event::rejected(kMaxOrders, Status::OrderIdOutOfRange, Side::Buy, 150, 10),
-                      Event::rejected_market(kMaxOrders + 1, Status::OrderIdOutOfRange,
-                                             Side::Buy, 10)}));
-    EXPECT_EQ(book.live_orders(), 0U);
-}
-
 TEST_F(OrderBookTest, RejectsDuplicateOrderId) {
     place(1, Side::Buy, 150, 10);
 
@@ -414,7 +403,7 @@ TEST_F(OrderBookTest, RejectsUnknownIdOnCancel) {
 
     EXPECT_EQ(book.cancel(1), Status::UnknownOrderId);           // already cancelled
     EXPECT_EQ(book.cancel(2), Status::UnknownOrderId);           // never existed
-    EXPECT_EQ(book.cancel(kMaxOrders), Status::UnknownOrderId);  // out of id range
+    EXPECT_EQ(book.cancel(kMaxOrders), Status::UnknownOrderId);  // never existed either
 
     EXPECT_EQ(sink.take(), (Events{Event::rejected(1, Status::UnknownOrderId, Side::Buy, 0, 0),
                                    Event::rejected(2, Status::UnknownOrderId, Side::Buy, 0, 0),
@@ -448,6 +437,131 @@ TEST_F(OrderBookTest, ReusesIdAfterFillAndAfterCancel) {
     // A taker that filled completely never rested, so its id is free too.
     EXPECT_EQ(book.add_limit(8, Side::Buy, 145, 1), Status::Ok);
     EXPECT_EQ(book.live_orders(), 2U);
+}
+
+// ---- Client-chosen ids ----
+
+TEST_F(OrderBookTest, AcceptsArbitrarySparseIds) {
+    constexpr OrderId kMax = std::numeric_limits<OrderId>::max();
+    constexpr OrderId kHigh = OrderId{1} << 63;
+    constexpr OrderId kOdd = 0xDEAD'BEEF'CAFE'F00DULL;
+
+    place(kMax, Side::Sell, 150, 5);
+    place(kHigh, Side::Sell, 150, 5);
+    place(0, Side::Buy, 140, 7);
+    place(kOdd, Side::Buy, 140, 3);
+    EXPECT_EQ(book.live_orders(), 4U);
+    EXPECT_EQ(queue_ids(book, Side::Sell, 150), (Ids{kMax, kHigh}));
+    EXPECT_EQ(queue_ids(book, Side::Buy, 140), (Ids{0, kOdd}));
+
+    // Fills, reduce and cancel all find orders by these ids.
+    EXPECT_EQ(book.add_limit(kMax - 1, Side::Buy, 150, 6), Status::Ok);
+    EXPECT_EQ(book.reduce(kOdd, 1), Status::Ok);
+    EXPECT_EQ(book.cancel(0), Status::Ok);
+    EXPECT_EQ(sink.take(), (Events{Event::accepted(kMax - 1, Side::Buy, 150, 6),
+                                   Event::fill(kMax - 1, kMax, Side::Buy, 150, 5),
+                                   Event::fill(kMax - 1, kHigh, Side::Buy, 150, 1),
+                                   Event::reduced(kOdd, Side::Buy, 140, 2),
+                                   Event::cancelled(0, Side::Buy, 140, 7)}));
+    EXPECT_EQ(book.find(kMax), nullptr);
+    EXPECT_EQ(live(kHigh).qty, 4U);
+    EXPECT_EQ(book.find(0), nullptr);
+    EXPECT_EQ(book.live_orders(), 2U);
+}
+
+TEST_F(OrderBookTest, IdsSharingLowBitsFillTheBook) {
+    // kMaxOrders ids that differ only in their top 32 bits.
+    for (OrderId k = 0; k < kMaxOrders; ++k) {
+        place(k << 32, Side::Buy, kMinPrice + static_cast<Price>(k % 10), 1);
+    }
+    EXPECT_EQ(book.live_orders(), kMaxOrders);
+    for (OrderId k = 0; k < kMaxOrders; k += 2) {
+        EXPECT_EQ(book.cancel(k << 32), Status::Ok);
+    }
+    for (OrderId k = 0; k < kMaxOrders; ++k) {
+        EXPECT_EQ(book.find(k << 32) != nullptr, k % 2 == 1) << k;
+    }
+}
+
+// ---- Capacity: BookFull ----
+
+// A 4-order book, filled with two bids at 150 and two asks at 160.
+class FullBookTest : public ::testing::Test {
+protected:
+    static constexpr std::size_t kCapacity = 4;
+
+    void SetUp() override {
+        ASSERT_EQ(book.add_limit(1, Side::Buy, 150, 5), Status::Ok);
+        ASSERT_EQ(book.add_limit(2, Side::Buy, 150, 5), Status::Ok);
+        ASSERT_EQ(book.add_limit(3, Side::Sell, 160, 5), Status::Ok);
+        ASSERT_EQ(book.add_limit(4, Side::Sell, 160, 5), Status::Ok);
+        ASSERT_EQ(book.live_orders(), kCapacity);
+        sink.events.clear();
+    }
+
+    RecordingSink sink;
+    TestBook book{BookConfig{kMinPrice, kMaxPrice, kCapacity}, sink};
+};
+
+TEST_F(FullBookTest, RejectsNonCrossingLimitWithoutSideEffects) {
+    EXPECT_EQ(book.add_limit(10, Side::Buy, 155, 1), Status::BookFull);   // inside the spread
+    EXPECT_EQ(book.add_limit(11, Side::Buy, 159, 1), Status::BookFull);   // one tick short
+    EXPECT_EQ(book.add_limit(12, Side::Sell, 199, 1), Status::BookFull);  // deep on its side
+    EXPECT_EQ(book.add_limit(13, Side::Sell, 151, 1), Status::BookFull);
+
+    EXPECT_EQ(sink.take(), (Events{Event::rejected(10, Status::BookFull, Side::Buy, 155, 1),
+                                   Event::rejected(11, Status::BookFull, Side::Buy, 159, 1),
+                                   Event::rejected(12, Status::BookFull, Side::Sell, 199, 1),
+                                   Event::rejected(13, Status::BookFull, Side::Sell, 151, 1)}));
+    EXPECT_EQ(book.live_orders(), kCapacity);
+    EXPECT_EQ(queue_ids(book, Side::Buy, 150), (Ids{1, 2}));
+    EXPECT_EQ(queue_ids(book, Side::Sell, 160), (Ids{3, 4}));
+    EXPECT_EQ(book.find(10), nullptr);
+}
+
+TEST_F(FullBookTest, DuplicateIdTakesPrecedenceOverBookFull) {
+    EXPECT_EQ(book.add_limit(1, Side::Buy, 155, 1), Status::DuplicateOrderId);
+}
+
+TEST_F(FullBookTest, CrossingOrderIsAcceptedAndItsRemainderRests) {
+    // Crosses the best ask, eats both asks at 160 and rests 2 at 160:
+    // the slots the makers released make room for it.
+    EXPECT_EQ(book.add_limit(20, Side::Buy, 160, 12), Status::Ok);
+
+    EXPECT_EQ(sink.take(), (Events{Event::accepted(20, Side::Buy, 160, 12),
+                                   Event::fill(20, 3, Side::Buy, 160, 5),
+                                   Event::fill(20, 4, Side::Buy, 160, 5)}));
+    EXPECT_EQ(book.live_orders(), 3U);
+    const Order* rested = book.find(20);
+    ASSERT_NE(rested, nullptr);
+    EXPECT_EQ(rested->qty, 2U);
+    EXPECT_EQ(book.best_bid(), 160);
+    EXPECT_EQ(book.best_ask(), std::nullopt);
+}
+
+TEST_F(FullBookTest, CrossingOrderFullyFilledNeedsNoSlot) {
+    EXPECT_EQ(book.add_limit(21, Side::Sell, 150, 3), Status::Ok);
+
+    EXPECT_EQ(sink.take(), (Events{Event::accepted(21, Side::Sell, 150, 3),
+                                   Event::fill(21, 1, Side::Sell, 150, 3)}));
+    EXPECT_EQ(book.live_orders(), kCapacity);
+    EXPECT_EQ(book.find(21), nullptr);
+}
+
+TEST_F(FullBookTest, MarketOrderIsNeverBookFull) {
+    EXPECT_EQ(book.add_market(30, Side::Sell, 2), Status::Ok);
+
+    EXPECT_EQ(sink.take(), (Events{Event::accepted_market(30, Side::Sell, 2),
+                                   Event::fill(30, 1, Side::Sell, 150, 2, OrderType::Market)}));
+    EXPECT_EQ(book.live_orders(), kCapacity);
+}
+
+TEST_F(FullBookTest, CancelFreesASlot) {
+    ASSERT_EQ(book.add_limit(40, Side::Buy, 155, 1), Status::BookFull);
+    ASSERT_EQ(book.cancel(2), Status::Ok);
+    EXPECT_EQ(book.add_limit(40, Side::Buy, 155, 1), Status::Ok);
+    EXPECT_EQ(book.best_bid(), 155);
+    EXPECT_EQ(book.add_limit(41, Side::Buy, 155, 1), Status::BookFull);
 }
 
 // ---- Construction ----

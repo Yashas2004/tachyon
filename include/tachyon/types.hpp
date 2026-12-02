@@ -20,8 +20,9 @@ using Qty = std::uint32_t;
 // realistic number of orders.
 using TotalQty = std::uint64_t;
 
-// Order ids are dense and assigned by our own gateway, so the book can use
-// them directly as indices into a pre-sized lookup table (see OrderBook).
+// Order ids are chosen by clients: any 64-bit value, with no density or range
+// assumption. The book finds orders by id through a hash map (OrderIdMap).
+// An id may be reused once its previous order has left the book.
 using OrderId = std::uint64_t;
 
 enum class Side : std::uint8_t { Buy, Sell };
@@ -47,9 +48,9 @@ enum class Status : std::uint8_t {
     Ok,
     ZeroQuantity,       // order qty, or the amount to reduce by, was 0
     PriceOutOfRange,    // limit price outside [min_price, max_price]
-    OrderIdOutOfRange,  // id >= max_orders: it has no slot in the lookup table
     DuplicateOrderId,   // id belongs to an order that is still live
     UnknownOrderId,     // cancel or reduce of an id that is not live
+    BookFull,           // max_orders orders already rest and this one would too
 };
 
 }  // namespace tachyon

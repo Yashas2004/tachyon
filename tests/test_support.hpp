@@ -26,9 +26,9 @@ inline const char* to_string(Status status) {
         case Status::Ok: return "Ok";
         case Status::ZeroQuantity: return "ZeroQuantity";
         case Status::PriceOutOfRange: return "PriceOutOfRange";
-        case Status::OrderIdOutOfRange: return "OrderIdOutOfRange";
         case Status::DuplicateOrderId: return "DuplicateOrderId";
         case Status::UnknownOrderId: return "UnknownOrderId";
+        case Status::BookFull: return "BookFull";
     }
     return "?";
 }

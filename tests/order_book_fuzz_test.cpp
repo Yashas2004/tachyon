@@ -172,13 +172,9 @@ private:
 
     // Mostly the next id in sequence, wrapping around the id range: an id
     // last used thousands of operations ago is almost always free again,
-    // which exercises id reuse. Sometimes a live id (DuplicateOrderId) or one
-    // just past the end of the range (OrderIdOutOfRange).
+    // which exercises id reuse. Sometimes a live id (DuplicateOrderId).
     OrderId new_order_id(const LiveIds& live) {
         const int roll = uniform(0, 99);
-        if (roll < 2) {
-            return kMaxOrders + static_cast<OrderId>(uniform(0, 3));
-        }
         if (roll < 5 && live.size() > 0) {
             return random_live_id(live);
         }
@@ -188,7 +184,7 @@ private:
     }
 
     // Mostly a live order. Otherwise any id, including a few past the end of
-    // the range, which is usually not live: exercises UnknownOrderId.
+    // the generated range, which is never live: exercises UnknownOrderId.
     OrderId existing_order_id(const LiveIds& live) {
         if (live.size() == 0 || percent(10)) {
             return static_cast<OrderId>(uniform(0, static_cast<int>(kMaxOrders) + 3));
@@ -375,6 +371,10 @@ TEST(OrderBookFuzzTest, MatchesReferenceBookAfterEveryOperation) {
     RecordProperty("max_live_orders", std::to_string(max_live));
     for (std::size_t s = 1; s < rejects_by_status.size(); ++s) {
         const std::string name = to_string(static_cast<Status>(s));
+        // Not reachable yet: the book never gets near kMaxOrders here.
+        if (static_cast<Status>(s) == Status::BookFull) {
+            continue;
+        }
         EXPECT_GT(rejects_by_status[s], std::size_t{0}) << "no " << name << " rejects";
         RecordProperty("rejects_" + name, std::to_string(rejects_by_status[s]));
     }
