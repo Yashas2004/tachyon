@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -81,14 +82,16 @@ TEST(NetFlowControl, ClientThatStopsReadingIsDisconnectedAndOthersCarryOn) {
 
 // The real publisher behind a deliberate delay per message, so the book
 // outruns it: the event ring fills, the book stalls, the command ring fills
-// behind it, and the gateway has to hold off.
+// behind it, and the gateway has to hold off. 10 us per message keeps the
+// publisher the bottleneck by a wide margin even under TSan, where every
+// other stage is slowed too.
 class SlowPublisher {
 public:
     SlowPublisher(const PublisherConfig& config, SharedSessionState& shared)
         : publisher_(config, shared) {}
 
     void on_message(const Outbound& message) noexcept {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(2);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(10);
         while (std::chrono::steady_clock::now() < until) {
         }
         publisher_.on_message(message);
@@ -120,17 +123,21 @@ TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
     TestClient client(gateway.port());
     ASSERT_TRUE(try_logon(client).has_value());
 
-    // A burst, sent from another thread while this one reads.
-    constexpr std::uint64_t kBurst = 20'000;
-    std::thread sender([&] {
+    // A burst, encoded up front and written in one go from another thread
+    // while this one reads. One large write lands in the gateway's socket
+    // at once, so the gateway decodes at its own speed rather than the
+    // client's: sent as one small send() per request, a client slowed by a
+    // sanitizer could fail to outpace the publisher and never fill the ring.
+    constexpr std::uint64_t kBurst = 5'000;
+    std::vector<std::byte> burst(kBurst * sizeof(Cancel));
+    for (std::uint64_t coid = 1; coid <= kBurst; ++coid) {
         Cancel cancel;
-        for (std::uint64_t coid = 1; coid <= kBurst; ++coid) {
-            cancel.coid = coid;
-            if (!client.send(cancel)) {
-                return;
-            }
-        }
-    });
+        cancel.coid = coid;
+        stamp_header(cancel, static_cast<std::uint32_t>(coid + 1));  // Logon was 1
+        (void)write_message(cancel, std::span(burst).subspan((coid - 1) * sizeof(Cancel)));
+    }
+    std::atomic<bool> sent{false};
+    std::thread sender([&] { sent.store(client.send_bytes(burst)); });
     std::uint64_t in_order = 0;
     std::uint64_t received = 0;
     while (received < kBurst) {
@@ -147,6 +154,7 @@ TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
     gateway.request_stop();
     pipeline.join();
 
+    EXPECT_TRUE(sent.load());
     EXPECT_EQ(received, kBurst);
     EXPECT_EQ(in_order, kBurst);
     EXPECT_GT(gateway.stats().pauses, 0U);
