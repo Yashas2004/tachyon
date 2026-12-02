@@ -116,7 +116,10 @@ struct PipelineStats {
 };
 
 // The book's EventSink: turns each Event into an Outbound and pushes it to
-// the event ring.
+// the event ring. Written for every event, by the book thread only, so it
+// gets cache lines of its own: anything sharing a line with it would be
+// invalidated in other cores' caches on every event (see Pipeline's
+// "Stage-local state").
 //
 // One-event lookahead: an event is held back until the next one arrives, so
 // that when the command finishes (end_command()), the held event is known to
@@ -125,7 +128,7 @@ struct PipelineStats {
 // delaying each event until the next one exists, which is at most the rest
 // of one command's matching.
 template <std::size_t EventCapacity>
-class RingSink {
+class alignas(kCacheLineSize) RingSink {
 public:
     using Ring = SpscRing<Outbound, EventCapacity>;
 
@@ -318,8 +321,12 @@ private:
         const std::uint64_t mask = stamping ? config_.stamp_every - 1 : 0;
         std::uint64_t count = 0;
         std::uint64_t full_spins = 0;
+        // Locals, not members, inside the loop: see "Stage-local state"
+        // below.
+        Source& source = source_;
+        CommandRing& commands = *commands_;
         Command command;
-        while (source_.next(command)) {
+        while (source.next(command)) {
             if (stamping && (count & mask) == 0 && command.ingress_ns == 0) {
                 // Stamped as the command enters, before the push: any time
                 // spent waiting for room in the ring counts as latency, which
@@ -327,13 +334,13 @@ private:
                 command.ingress_ns = now_ns();
             }
             ++count;
-            while (!commands_->try_push(command)) {
+            while (!commands.try_push(command)) {
                 ++full_spins;
                 cpu_relax();
             }
         }
         const Command shutdown = Command::shutdown();
-        while (!commands_->try_push(shutdown)) {
+        while (!commands.try_push(shutdown)) {
             ++full_spins;
             cpu_relax();
         }
@@ -341,14 +348,17 @@ private:
     }
 
     void run_book() noexcept {
+        CommandRing& commands = *commands_;
+        Book& book = *book_;
+        Sink& sink = sink_;
         std::array<Command, kBatch> batch;
         Seq seq = config_.first_seq;
         std::uint64_t applied = 0;
         while (true) {
             std::size_t n = 0;
             if constexpr (BatchPop) {
-                n = commands_->try_pop_batch(batch);
-            } else if (commands_->try_pop(batch[0])) {
+                n = commands.try_pop_batch(batch);
+            } else if (commands.try_pop(batch[0])) {
                 n = 1;
             }
             if (n == 0) {
@@ -364,15 +374,15 @@ private:
                 if (command.type == CommandType::Shutdown) {
                     // The gateway sends nothing after Shutdown, so it is the
                     // last command in this batch.
-                    sink_.end_of_stream(seq);
+                    sink.end_of_stream(seq);
                     stats_.commands = applied;
-                    stats_.events = sink_.events();
-                    stats_.event_ring_full_spins = sink_.full_spins();
+                    stats_.events = sink.events();
+                    stats_.event_ring_full_spins = sink.full_spins();
                     return;
                 }
-                sink_.begin_command(seq, command.ingress_ns);
-                (void)apply(*book_, command);
-                sink_.end_command();
+                sink.begin_command(seq, command.ingress_ns);
+                (void)apply(book, command);
+                sink.end_command();
                 ++seq;  // wraps by design (see Seq)
                 ++applied;
             }
@@ -380,16 +390,18 @@ private:
     }
 
     void run_publisher() noexcept {
+        EventRing& events = *events_;
+        Handler& handler = handler_;
         std::array<Outbound, kBatch> batch;
         std::uint64_t delivered = 0;
         while (true) {
-            const std::size_t n = events_->try_pop_batch(batch);
+            const std::size_t n = events.try_pop_batch(batch);
             if (n == 0) {
                 cpu_relax();
                 continue;
             }
             for (std::size_t i = 0; i < n; ++i) {
-                handler_.on_message(batch[i]);
+                handler.on_message(batch[i]);
                 ++delivered;
                 if (batch[i].end_of_stream()) {
                     stats_.messages_delivered = delivered;
@@ -399,6 +411,17 @@ private:
         }
     }
 
+    // Stage-local state. Each stage copies the pointers and references it
+    // uses into locals before its loop, and the book's sink sits on cache
+    // lines of its own (RingSink is alignas(64)). Both matter: the members
+    // below share cache lines, and a call the compiler cannot see through
+    // (the ring, the source, the handler) forces it to reload members such
+    // as commands_ or handler_ from *this on every iteration. While the
+    // book thread wrote its sink, which sat next to them, every such reload
+    // missed: the gateway and the publisher kept pulling a line the book
+    // kept modifying. Measured with the pipeline benchmark: unpaced
+    // throughput 3.7M -> 7.8-8.2M commands/s, and 5M commands/s became
+    // sustainable (p50 >1 ms -> 0.73 us). See docs/pipeline.md.
     PipelineConfig config_;
     Source& source_;
     Handler& handler_;
