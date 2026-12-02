@@ -21,7 +21,7 @@ FetchContent_MakeAvailable(benchmark)
 # swapped for a custom main (e.g. one that pins the thread to a core) without
 # changing the link line.
 add_executable(tachyon_bench
-    placeholder_bench.cpp)
+    order_book_bench.cpp)
 target_link_libraries(tachyon_bench PRIVATE
     tachyon::tachyon
     benchmark::benchmark)
