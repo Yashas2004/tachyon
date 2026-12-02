@@ -29,14 +29,23 @@ inline constexpr std::size_t kCacheLineSize = 64;
 //       36     1  side   cancel: pick the bid or ask ladder
 //       37     3  (padding)
 //
-// Cache lines: orders are stored contiguously (see OrderBook). With a 40-byte
-// stride, 8 orders fill exactly 5 cache lines, and about half of them
-// straddle a line boundary, so touching one of those can cost two cache
-// misses instead of one. alignas(64) would guarantee one line per order, but
-// at 64 B instead of 40 B (60% more memory) fewer orders fit in L1/L2, and the
-// book as a whole misses more often. We keep 40 B for now. Phase 2 replaces
-// order storage with a pool and revisits this with benchmark data.
-struct Order {
+// Cache lines: orders are stored contiguously (see OrderPool). With a 40-byte
+// stride, 8 orders fill exactly 5 cache lines, and 3 of every 8 straddle a
+// line boundary, so touching one of those can cost two cache misses instead
+// of one. alignas(64) would guarantee one line per order, but at 64 B instead
+// of 40 B (60% more memory) fewer orders fit in each cache level and the TLB,
+// and the book as a whole misses more often. Phase 2 revisits this with
+// benchmark data.
+//
+// TACHYON_ORDER_ALIGN exists only so bench/order_layout_bench.cpp can build
+// the alternative layout for comparison. Never set it in a build that also
+// links code compiled without it: Order would then have two definitions
+// (an ODR violation).
+#ifndef TACHYON_ORDER_ALIGN
+#define TACHYON_ORDER_ALIGN 8
+#endif
+
+struct alignas(TACHYON_ORDER_ALIGN) Order {
     Order* prev = nullptr;
     Order* next = nullptr;
     OrderId id = 0;
@@ -49,8 +58,15 @@ static_assert(std::is_standard_layout_v<Order>,
               "offsetof below is only well-defined for standard-layout types");
 static_assert(std::is_trivially_copyable_v<Order>);
 
+#if TACHYON_ORDER_ALIGN == 8
 static_assert(sizeof(Order) == 40, "Order layout changed: update the table above");
 static_assert(alignof(Order) == 8);
+#elif TACHYON_ORDER_ALIGN == 64
+static_assert(sizeof(Order) == 64);
+static_assert(alignof(Order) == 64);
+#else
+#error "TACHYON_ORDER_ALIGN must be 8 or 64"
+#endif
 static_assert(offsetof(Order, prev) == 0);
 static_assert(offsetof(Order, next) == 8);
 static_assert(offsetof(Order, id) == 16);

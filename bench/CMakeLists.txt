@@ -26,3 +26,19 @@ target_link_libraries(tachyon_bench PRIVATE
     tachyon::tachyon
     benchmark::benchmark)
 tachyon_set_warnings(tachyon_bench)
+
+# Order layout experiment (see docs/order-layout.md): the same benchmark
+# built once per Order layout. These targets deliberately do not link the
+# tachyon library: it is compiled with the default layout, and mixing two
+# definitions of Order in one program would be an ODR violation. The book is
+# header-only, so the include directory is all they need.
+foreach(order_align 40 64)
+    set(target tachyon_layout_bench_${order_align})
+    add_executable(${target} order_layout_bench.cpp)
+    target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    target_link_libraries(${target} PRIVATE benchmark::benchmark)
+    if(order_align EQUAL 64)
+        target_compile_definitions(${target} PRIVATE TACHYON_ORDER_ALIGN=64)
+    endif()
+    tachyon_set_warnings(${target})
+endforeach()
