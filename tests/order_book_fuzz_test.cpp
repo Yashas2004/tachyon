@@ -10,24 +10,32 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace tachyon::test {
 namespace {
 
 // A narrow band (64 ticks) keeps the book dense enough for lots of matching
-// while still leaving gaps for the next-best-level scan to cross. The book
-// hovers around kTargetLive resting orders (see OpGenerator::next()), far
-// below kMaxOrders, so sequential ids wrapping around rarely hit a live order.
+// while still leaving gaps for the next-best-level scan to cross. Normally
+// the book hovers around kTargetLive resting orders (see OpGenerator::next()).
+// Every kFloodPeriod steps a flood of kFloodLength steps stops cancelling and
+// piles on resting orders until the book reaches kMaxOrders, so pool
+// exhaustion (BookFull, and crossing orders accepted while full) is
+// exercised regularly. The small kMaxOrders also keeps the id map's table
+// small, so probe chains wrap around its end often.
 constexpr Price kMinPrice = 1000;
 constexpr Price kMaxPrice = 1063;
 constexpr Price kMidPrice = 1031;
-constexpr std::size_t kMaxOrders = 4096;
+constexpr std::size_t kMaxOrders = 512;
 constexpr std::size_t kTargetLive = 300;
+constexpr int kFloodPeriod = 10'000;
+constexpr int kFloodLength = 2'000;
 constexpr int kSteps = 100'000;
 constexpr std::uint64_t kDefaultSeed = 0x7AC4'0001;
 
@@ -77,49 +85,64 @@ Status apply(Book& book, const Op& op) {
 }
 
 // The ids of the orders currently resting in the book, so the generator can
-// aim cancels, reduces and duplicate ids at real orders. The test re-syncs
-// every id an operation could have changed, after every step. O(1) add,
-// remove and random pick.
+// aim cancels, reduces and duplicate ids at real orders, plus a ring of
+// recently dead ids to reuse. The test re-syncs every id an operation could
+// have changed, after every step. O(1) add, remove and random pick.
 class LiveIds {
 public:
-    LiveIds() : slot_(kMaxOrders, kAbsent) {}
-
     // Records whether `id` is live now.
     void sync(OrderId id, bool live) {
-        if (id >= kMaxOrders) {
-            return;
-        }
-        const bool tracked = slot_[id] != kAbsent;
+        const auto found = index_.find(id);
+        const bool tracked = found != index_.end();
         if (live && !tracked) {
-            slot_[id] = ids_.size();
+            index_.emplace(id, ids_.size());
             ids_.push_back(id);
         } else if (!live && tracked) {
-            // Swap-remove: move the last id into the freed slot.
-            const std::size_t index = slot_[id];
+            // Swap-remove: move the last id into the freed position.
+            const std::size_t position = found->second;
             const OrderId last = ids_.back();
-            ids_[index] = last;
-            slot_[last] = index;
+            ids_[position] = last;
+            index_[last] = position;
             ids_.pop_back();
-            slot_[id] = kAbsent;
+            index_.erase(id);
+            remember_dead(id);
         }
     }
 
     [[nodiscard]] std::size_t size() const { return ids_.size(); }
     [[nodiscard]] OrderId at(std::size_t index) const { return ids_[index]; }
+    [[nodiscard]] const std::vector<OrderId>& dead() const { return dead_; }
 
 private:
-    static constexpr std::size_t kAbsent = static_cast<std::size_t>(-1);
+    static constexpr std::size_t kDeadRing = 256;
+
+    void remember_dead(OrderId id) {
+        if (dead_.size() < kDeadRing) {
+            dead_.push_back(id);
+        } else {
+            dead_[next_dead_] = id;
+            next_dead_ = (next_dead_ + 1) % kDeadRing;
+        }
+    }
+
     std::vector<OrderId> ids_;
-    std::vector<std::size_t> slot_;  // id -> index in ids_, or kAbsent
+    std::unordered_map<OrderId, std::size_t> index_;  // id -> position in ids_
+    std::vector<OrderId> dead_;  // recently dead ids, oldest overwritten first
+    std::size_t next_dead_ = 0;
 };
 
 // Random operations that hit every path: matching and resting near the
-// touch, whole-range prices (gaps and range edges), and every reject.
+// touch, whole-range prices (gaps and range edges), sparse and colliding
+// ids, a full book, and every reject.
 class OpGenerator {
 public:
     explicit OpGenerator(std::uint64_t seed) : rng_(seed) {}
 
-    Op next(const LiveIds& live) {
+    Op next(int step, const LiveIds& live) {
+        if (step % kFloodPeriod >= kFloodPeriod - kFloodLength) {
+            return next_flood(live);
+        }
+
         // Cancels get more likely as the book grows: 5% when empty, 20% at
         // kTargetLive orders, capped at 50%. That pulls the book back toward
         // kTargetLive instead of letting it drift to empty or grow without
@@ -156,8 +179,36 @@ public:
     }
 
 private:
+    // Flood: no cancels or reduces, so the book fills up. Mostly passive
+    // limits that rest (BookFull once the pool is exhausted), plus
+    // aggressive limits that cross the touch (accepted even when full, and
+    // their remainder may rest in a slot a maker just freed) and a few
+    // market orders.
+    Op next_flood(const LiveIds& live) {
+        Op op;
+        op.side = random_side();
+        op.id = new_order_id(live);
+        op.qty = order_qty();
+        const int roll = uniform(0, 99);
+        if (roll < 5) {
+            op.kind = OpKind::Market;
+            return op;
+        }
+        op.kind = OpKind::Limit;
+        const bool aggressive = roll < 35;
+        if (op.side == Side::Buy) {
+            op.price = aggressive ? kMidPrice + uniform(0, 12) : kMidPrice - uniform(2, 31);
+        } else {
+            op.price = aggressive ? kMidPrice - uniform(0, 12) : kMidPrice + uniform(2, 32);
+        }
+        return op;
+    }
+
     int uniform(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng_); }
     bool percent(int p) { return uniform(0, 99) < p; }
+    std::size_t index_below(std::size_t n) {
+        return std::uniform_int_distribution<std::size_t>(0, n - 1)(rng_);
+    }
 
     Side random_side() {
         if (uniform(0, 1) == 0) {
@@ -166,30 +217,49 @@ private:
         return Side::Sell;
     }
 
-    OrderId random_live_id(const LiveIds& live) {
-        return live.at(static_cast<std::size_t>(uniform(0, static_cast<int>(live.size()) - 1)));
+    OrderId random_live_id(const LiveIds& live) { return live.at(index_below(live.size())); }
+
+    // Ids with a shared structure, likely to collide with each other in the
+    // book's id map: equal low 32 bits, or packed against UINT64_MAX.
+    OrderId structured_id() {
+        const auto k = static_cast<OrderId>(uniform(0, 63));
+        if (uniform(0, 1) == 0) {
+            return (k << 32) | 0x5EED;
+        }
+        return std::numeric_limits<OrderId>::max() - k;
     }
 
-    // Mostly the next id in sequence, wrapping around the id range: an id
-    // last used thousands of operations ago is almost always free again,
-    // which exercises id reuse. Sometimes a live id (DuplicateOrderId).
+    // Any 64-bit value, sparse as real client ids are. Sometimes a
+    // structured id, a recently dead id (id reuse), or a live id
+    // (DuplicateOrderId).
     OrderId new_order_id(const LiveIds& live) {
         const int roll = uniform(0, 99);
         if (roll < 5 && live.size() > 0) {
             return random_live_id(live);
         }
-        const OrderId id = next_sequential_id_;
-        next_sequential_id_ = (next_sequential_id_ + 1) % kMaxOrders;
-        return id;
+        if (roll < 15 && !live.dead().empty()) {
+            return live.dead()[index_below(live.dead().size())];
+        }
+        if (roll < 25) {
+            return structured_id();
+        }
+        return rng_();
     }
 
-    // Mostly a live order. Otherwise any id, including a few past the end of
-    // the generated range, which is never live: exercises UnknownOrderId.
+    // Mostly a live order. Otherwise a recently dead id or a random one,
+    // which are (almost always) not live: exercises UnknownOrderId.
     OrderId existing_order_id(const LiveIds& live) {
-        if (live.size() == 0 || percent(10)) {
-            return static_cast<OrderId>(uniform(0, static_cast<int>(kMaxOrders) + 3));
+        const int roll = uniform(0, 99);
+        if (live.size() > 0 && roll < 85) {
+            return random_live_id(live);
         }
-        return random_live_id(live);
+        if (roll < 93 && !live.dead().empty()) {
+            return live.dead()[index_below(live.dead().size())];
+        }
+        if (roll < 96) {
+            return structured_id();
+        }
+        return rng_();
     }
 
     Price limit_price(Side side) {
@@ -219,7 +289,6 @@ private:
     }
 
     std::mt19937_64 rng_;
-    OrderId next_sequential_id_ = 0;
 };
 
 // ---- Full-depth comparison ----
@@ -327,9 +396,13 @@ TEST(OrderBookFuzzTest, MatchesReferenceBookAfterEveryOperation) {
     std::size_t rejects = 0;
     std::size_t max_live = 0;
     std::array<std::size_t, 6> rejects_by_status{};  // indexed by Status
+    std::size_t steps_at_capacity = 0;
+    std::size_t crossing_accepted_while_full = 0;  // limit accepted with the pool full
+    std::size_t rested_while_full = 0;             // ...and part of it rested
 
     for (int step = 0; step < kSteps; ++step) {
-        const Op op = generator.next(live);
+        const Op op = generator.next(step, live);
+        const bool was_full = book.live_orders() == kMaxOrders;
         sink.events.clear();
         reference.events.clear();
 
@@ -360,21 +433,34 @@ TEST(OrderBookFuzzTest, MatchesReferenceBookAfterEveryOperation) {
         if (book.live_orders() > max_live) {
             max_live = book.live_orders();
         }
+        ASSERT_LE(book.live_orders(), kMaxOrders) << describe(step, op);
+        if (was_full) {
+            ++steps_at_capacity;
+            if (op.kind == OpKind::Limit && got == Status::Ok) {
+                ++crossing_accepted_while_full;
+                if (book.find(op.id) != nullptr) {
+                    ++rested_while_full;
+                }
+            }
+        }
     }
 
     // Guard against a generator that silently stops exercising the book:
-    // plenty of fills, real depth, and every reject code at least once.
+    // plenty of fills, real depth, a full book that still accepts crossing
+    // orders, and every reject code at least once.
     EXPECT_GT(fills, static_cast<std::size_t>(kSteps / 10));
-    EXPECT_GT(max_live, std::size_t{100});
+    EXPECT_EQ(max_live, kMaxOrders);
+    EXPECT_GT(steps_at_capacity, std::size_t{100});
+    EXPECT_GT(crossing_accepted_while_full, std::size_t{0});
+    EXPECT_GT(rested_while_full, std::size_t{0});
     RecordProperty("fills", std::to_string(fills));
     RecordProperty("rejects", std::to_string(rejects));
     RecordProperty("max_live_orders", std::to_string(max_live));
+    RecordProperty("steps_at_capacity", std::to_string(steps_at_capacity));
+    RecordProperty("crossing_accepted_while_full", std::to_string(crossing_accepted_while_full));
+    RecordProperty("rested_while_full", std::to_string(rested_while_full));
     for (std::size_t s = 1; s < rejects_by_status.size(); ++s) {
         const std::string name = to_string(static_cast<Status>(s));
-        // Not reachable yet: the book never gets near kMaxOrders here.
-        if (static_cast<Status>(s) == Status::BookFull) {
-            continue;
-        }
         EXPECT_GT(rejects_by_status[s], std::size_t{0}) << "no " << name << " rejects";
         RecordProperty("rejects_" + name, std::to_string(rejects_by_status[s]));
     }
