@@ -34,9 +34,9 @@ tachyon_set_warnings(tachyon_tests)
 # fewer items, chosen so the whole suite stays under ~10 s per preset. The
 # TACHYON_SPSC_ITEMS environment variable overrides this at run time.
 if(TACHYON_SANITIZER STREQUAL "tsan")
-    set(spsc_stress_items 3000000)
+    set(spsc_stress_items 2000000)
 elseif(TACHYON_SANITIZER STREQUAL "asan-ubsan")
-    set(spsc_stress_items 20000000)
+    set(spsc_stress_items 12000000)
 else()
     set(spsc_stress_items 100000000)
 endif()

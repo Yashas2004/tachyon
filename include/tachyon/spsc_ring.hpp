@@ -19,6 +19,18 @@ namespace tachyon {
 template <typename T>
 concept RingItem = std::is_trivially_copyable_v<T>;
 
+// Switches for the two optimisations described below, so
+// bench/spsc_bench.cpp can measure what each is worth. Benchmark use only:
+// production code takes the default, which enables both.
+//   cache_remote_index = false: every operation loads the other side's
+//       index, instead of only when the ring looks full or empty.
+//   pad = false: the indices and slots are packed together with no
+//       cache-line separation (natural alignment only).
+struct SpscTuning {
+    bool cache_remote_index = true;
+    bool pad = true;
+};
+
 // Bounded, lock-free, single-producer single-consumer FIFO.
 //
 // Exactly one thread may call try_push, and exactly one (other) thread may
@@ -118,8 +130,8 @@ concept RingItem = std::is_trivially_copyable_v<T>;
 // The slots are stored inline, so sizeof(SpscRing) is about
 // Capacity * sizeof(T). Allocate large rings once at startup
 // (std::make_unique honours the 64-byte alignment) rather than on a stack.
-template <RingItem T, std::size_t Capacity>
-class alignas(kCacheLineSize) SpscRing {
+template <RingItem T, std::size_t Capacity, SpscTuning Tuning = SpscTuning{}>
+class alignas(Tuning.pad ? kCacheLineSize : alignof(std::uint64_t)) SpscRing {
     static_assert(Capacity >= 1 && std::has_single_bit(Capacity),
                   "Capacity must be a power of two, so slot = counter & mask");
     static_assert(Capacity <= (std::size_t{1} << 62), "tail - head must stay exact");
@@ -151,7 +163,7 @@ public:
         // own last store; there is nothing to synchronize with.
         const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
 
-        if (tail - cached_head_ == Capacity) {
+        if (!Tuning.cache_remote_index || tail - cached_head_ == Capacity) {
             // Looks full: refresh the consumer's position.
             //
             // acquire: pairs with the consumer's head_.store(release) in
@@ -192,7 +204,7 @@ public:
         // relaxed: head_ is written only by this thread.
         const std::uint64_t head = head_.load(std::memory_order_relaxed);
 
-        if (head == cached_tail_) {
+        if (!Tuning.cache_remote_index || head == cached_tail_) {
             // Looks empty: refresh the producer's position.
             //
             // acquire: pairs with the producer's tail_.store(release); the
@@ -231,7 +243,7 @@ public:
         const std::uint64_t head = head_.load(std::memory_order_relaxed);
 
         std::uint64_t available = cached_tail_ - head;
-        if (available < out.size()) {
+        if (!Tuning.cache_remote_index || available < out.size()) {
             // The cache shows fewer items than wanted: refresh once.
             // acquire: as in try_pop; makes every slot up to the new tail
             // visible to the copies below.
@@ -269,7 +281,11 @@ public:
 
 private:
     static constexpr std::size_t kMask = Capacity - 1;
-    static constexpr std::size_t kSlotAlign = std::max(kCacheLineSize, alignof(T));
+    // Start of each region: its own cache line, unless padding is switched
+    // off for the benchmark.
+    static constexpr std::size_t kRegionAlign =
+        Tuning.pad ? kCacheLineSize : alignof(std::atomic<std::uint64_t>);
+    static constexpr std::size_t kSlotAlign = std::max(kRegionAlign, alignof(T));
 
     static constexpr std::size_t index(std::uint64_t counter) noexcept {
         return static_cast<std::size_t>(counter & kMask);
@@ -278,11 +294,11 @@ private:
     std::byte* slot(std::uint64_t counter) noexcept { return slot_at(index(counter)); }
 
     // Producer line.
-    alignas(kCacheLineSize) std::atomic<std::uint64_t> tail_{0};
+    alignas(kRegionAlign) std::atomic<std::uint64_t> tail_{0};
     std::uint64_t cached_head_ = 0;  // producer's copy of head_, never ahead of it
 
     // Consumer line.
-    alignas(kCacheLineSize) std::atomic<std::uint64_t> head_{0};
+    alignas(kRegionAlign) std::atomic<std::uint64_t> head_{0};
     std::uint64_t cached_tail_ = 0;  // consumer's copy of tail_, never ahead of it
 
     // Slots: raw bytes, so T need not be default-constructible. Items are

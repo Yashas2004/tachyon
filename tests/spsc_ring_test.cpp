@@ -28,10 +28,32 @@ static_assert(!RingItem<std::unique_ptr<int>>);
 static_assert(alignof(SpscRing<std::uint64_t, 8>) == kCacheLineSize);
 static_assert(sizeof(SpscRing<std::uint64_t, 8>) % kCacheLineSize == 0);
 static_assert(sizeof(SpscRing<std::uint64_t, 8>) == 3 * kCacheLineSize);
+// Unpadded benchmark variant: four 8-byte index fields, then the slots.
+static_assert(sizeof(SpscRing<std::uint64_t, 8, SpscTuning{.pad = false}>) == 4 * 8 + 8 * 8);
 
-using Ring8 = SpscRing<std::uint64_t, 8>;
+// Every test runs against the production ring and both benchmark variants,
+// which must behave identically; only their speed may differ.
+struct Default {
+    static constexpr SpscTuning kTuning{};
+};
+struct NoCachedIndex {
+    static constexpr SpscTuning kTuning{.cache_remote_index = false};
+};
+struct NoPadding {
+    static constexpr SpscTuning kTuning{.pad = false};
+};
 
-TEST(SpscRingTest, NewRingIsEmpty) {
+template <typename Variant>
+class SpscRingTest : public ::testing::Test {};
+
+using Variants = ::testing::Types<Default, NoCachedIndex, NoPadding>;
+TYPED_TEST_SUITE(SpscRingTest, Variants);
+
+template <typename Variant, typename T, std::size_t Capacity>
+using RingOf = SpscRing<T, Capacity, Variant::kTuning>;
+
+TYPED_TEST(SpscRingTest, NewRingIsEmpty) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     std::uint64_t value = 99;
     std::array<std::uint64_t, 4> batch{};
@@ -41,7 +63,8 @@ TEST(SpscRingTest, NewRingIsEmpty) {
     EXPECT_EQ(ring.try_pop_batch(batch), 0U);
 }
 
-TEST(SpscRingTest, HoldsExactlyCapacityItems) {
+TYPED_TEST(SpscRingTest, HoldsExactlyCapacityItems) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     for (std::uint64_t i = 0; i < Ring8::capacity(); ++i) {
         ASSERT_TRUE(ring.try_push(i)) << "push " << i << " of " << Ring8::capacity();
@@ -57,7 +80,8 @@ TEST(SpscRingTest, HoldsExactlyCapacityItems) {
     EXPECT_FALSE(ring.try_push(101));
 }
 
-TEST(SpscRingTest, PopsInFifoOrder) {
+TYPED_TEST(SpscRingTest, PopsInFifoOrder) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     for (std::uint64_t i = 0; i < 5; ++i) {
         ASSERT_TRUE(ring.try_push(i * 10));
@@ -71,9 +95,10 @@ TEST(SpscRingTest, PopsInFifoOrder) {
     EXPECT_FALSE(ring.try_pop(value));
 }
 
-TEST(SpscRingTest, WrapsAroundOverManyCycles) {
+TYPED_TEST(SpscRingTest, WrapsAroundOverManyCycles) {
     // Fill levels cycle through 1..Capacity, so head and tail land on every
     // slot offset and pass the end of the array tens of thousands of times.
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     std::uint64_t next_push = 0;
     std::uint64_t next_pop = 0;
@@ -92,7 +117,8 @@ TEST(SpscRingTest, WrapsAroundOverManyCycles) {
     EXPECT_GT(next_pop, 100 * Ring8::capacity());
 }
 
-TEST(SpscRingTest, BatchPopReturnsWhatIsAvailable) {
+TYPED_TEST(SpscRingTest, BatchPopReturnsWhatIsAvailable) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     for (std::uint64_t i = 0; i < 3; ++i) {
         ASSERT_TRUE(ring.try_push(i));
@@ -105,7 +131,8 @@ TEST(SpscRingTest, BatchPopReturnsWhatIsAvailable) {
     EXPECT_EQ(ring.try_pop_batch(out), 0U);
 }
 
-TEST(SpscRingTest, BatchPopStopsAtSpanSize) {
+TYPED_TEST(SpscRingTest, BatchPopStopsAtSpanSize) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     for (std::uint64_t i = 0; i < 8; ++i) {
         ASSERT_TRUE(ring.try_push(i));
@@ -118,7 +145,8 @@ TEST(SpscRingTest, BatchPopStopsAtSpanSize) {
     EXPECT_EQ(out[2], 7U);
 }
 
-TEST(SpscRingTest, BatchPopAcrossTheEndOfTheArray) {
+TYPED_TEST(SpscRingTest, BatchPopAcrossTheEndOfTheArray) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     // Move head and tail to slot 6.
     for (std::uint64_t i = 0; i < 6; ++i) {
@@ -137,14 +165,16 @@ TEST(SpscRingTest, BatchPopAcrossTheEndOfTheArray) {
     }
 }
 
-TEST(SpscRingTest, BatchPopWithEmptySpanTakesNothing) {
+TYPED_TEST(SpscRingTest, BatchPopWithEmptySpanTakesNothing) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     ASSERT_TRUE(ring.try_push(1));
     EXPECT_EQ(ring.try_pop_batch(std::span<std::uint64_t>{}), 0U);
     EXPECT_EQ(ring.size_approx(), 1U);
 }
 
-TEST(SpscRingTest, BatchAndSinglePopsInterleave) {
+TYPED_TEST(SpscRingTest, BatchAndSinglePopsInterleave) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
     Ring8 ring;
     std::uint64_t next_push = 0;
     std::uint64_t next_pop = 0;
@@ -164,8 +194,8 @@ TEST(SpscRingTest, BatchAndSinglePopsInterleave) {
     }
 }
 
-TEST(SpscRingTest, CapacityOne) {
-    SpscRing<std::uint64_t, 1> ring;
+TYPED_TEST(SpscRingTest, CapacityOne) {
+    RingOf<TypeParam, std::uint64_t, 1> ring;
     std::uint64_t value = 0;
     for (std::uint64_t i = 0; i < 100; ++i) {
         ASSERT_TRUE(ring.try_push(i));
@@ -176,8 +206,8 @@ TEST(SpscRingTest, CapacityOne) {
     }
 }
 
-TEST(SpscRingTest, CapacityTwo) {
-    SpscRing<std::uint64_t, 2> ring;
+TYPED_TEST(SpscRingTest, CapacityTwo) {
+    RingOf<TypeParam, std::uint64_t, 2> ring;
     std::array<std::uint64_t, 2> out{};
     for (std::uint64_t i = 0; i < 100; ++i) {
         ASSERT_TRUE(ring.try_push(2 * i));
@@ -189,9 +219,9 @@ TEST(SpscRingTest, CapacityTwo) {
     }
 }
 
-TEST(SpscRingTest, CarriesEventsByValue) {
+TYPED_TEST(SpscRingTest, CarriesEventsByValue) {
     // A large ring belongs on the heap (see the header).
-    auto ring = std::make_unique<SpscRing<Event, 1024>>();
+    auto ring = std::make_unique<RingOf<TypeParam, Event, 1024>>();
     const Event fill = Event::fill(7, 3, Side::Sell, -42, 9, OrderType::Market);
     const Event reject = Event::rejected(8, Status::BookFull, Side::Buy, 100, 5);
     ASSERT_TRUE(ring->try_push(fill));

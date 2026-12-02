@@ -58,6 +58,7 @@ struct StressCase {
     bool pinned;
     bool batch;
     std::size_t capacity;
+    SpscTuning tuning{};
 };
 
 // What the consumer saw. Written only by the consumer thread and read after
@@ -70,9 +71,9 @@ struct Outcome {
     bool pinned_ok = true;
 };
 
-template <std::size_t Capacity>
+template <std::size_t Capacity, SpscTuning Tuning = SpscTuning{}>
 Outcome run(std::uint64_t items, const StressCase& config, const std::vector<int>& cpus) {
-    auto ring = std::make_unique<SpscRing<Payload, Capacity>>();
+    auto ring = std::make_unique<SpscRing<Payload, Capacity, Tuning>>();
     Outcome outcome;
     bool producer_pinned = true;
 
@@ -144,10 +145,14 @@ TEST_P(SpscRingStressTest, DeliversEveryItemOnceInOrderAndIntact) {
     RecordProperty("items", std::to_string(items));
 
     Outcome outcome;
+    ASSERT_TRUE(config.capacity == 2 || config.capacity == 1024);
     if (config.capacity == 2) {
         outcome = run<2>(items, config, cpus);
+    } else if (!config.tuning.cache_remote_index) {
+        outcome = run<1024, SpscTuning{.cache_remote_index = false}>(items, config, cpus);
+    } else if (!config.tuning.pad) {
+        outcome = run<1024, SpscTuning{.pad = false}>(items, config, cpus);
     } else {
-        ASSERT_EQ(config.capacity, 1024U);
         outcome = run<1024>(items, config, cpus);
     }
 
@@ -166,7 +171,11 @@ INSTANTIATE_TEST_SUITE_P(
                       // nearly every operation, so the cached indices are
                       // refreshed constantly and every slot is reused at
                       // maximum rate.
-                      StressCase{"PinnedCapacityTwo", true, false, 2}),
+                      StressCase{"PinnedCapacityTwo", true, false, 2},
+                      // The benchmark-only variants must be just as correct.
+                      StressCase{"PinnedNoCachedIndex", true, false, 1024,
+                                 SpscTuning{.cache_remote_index = false}},
+                      StressCase{"PinnedNoPadding", true, false, 1024, SpscTuning{.pad = false}}),
     [](const ::testing::TestParamInfo<StressCase>& param_info) { return param_info.param.name; });
 
 }  // namespace
