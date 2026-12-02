@@ -22,11 +22,26 @@ add_executable(tachyon_tests
     order_book_test.cpp
     order_id_map_test.cpp
     order_pool_test.cpp
+    spsc_ring_stress_test.cpp
     spsc_ring_test.cpp)
 target_link_libraries(tachyon_tests PRIVATE
     tachyon::tachyon
     GTest::gtest_main)
 tachyon_set_warnings(tachyon_tests)
+
+# Items per SPSC ring stress case. 100M in optimized builds. Sanitizers slow
+# the two threads' handoffs by roughly 5x (ASan) to 30x (TSan), so they get
+# fewer items, chosen so the whole suite stays under ~10 s per preset. The
+# TACHYON_SPSC_ITEMS environment variable overrides this at run time.
+if(TACHYON_SANITIZER STREQUAL "tsan")
+    set(spsc_stress_items 3000000)
+elseif(TACHYON_SANITIZER STREQUAL "asan-ubsan")
+    set(spsc_stress_items 20000000)
+else()
+    set(spsc_stress_items 100000000)
+endif()
+target_compile_definitions(tachyon_tests PRIVATE
+    TACHYON_SPSC_STRESS_ITEMS=${spsc_stress_items})
 
 # Registers each TEST() as its own ctest entry, so failures are reported per
 # test and `ctest -R` can select individual cases.
