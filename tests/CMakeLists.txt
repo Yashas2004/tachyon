@@ -19,6 +19,7 @@ include(GoogleTest)
 add_executable(tachyon_tests
     cpu_test.cpp
     flowgen_test.cpp
+    latency_histogram_test.cpp
     net_flow_control_test.cpp
     net_framing_fuzz_test.cpp
     net_gateway_test.cpp
@@ -35,6 +36,7 @@ add_executable(tachyon_tests
     spsc_ring_test.cpp)
 target_link_libraries(tachyon_tests PRIVATE
     tachyon::tachyon
+    tachyon::bench_support
     tachyon::flowgen
     tachyon::net
     GTest::gtest_main)

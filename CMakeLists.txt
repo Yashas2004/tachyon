@@ -64,6 +64,9 @@ tachyon_set_warnings(tachyon)
 # check its determinism and the benchmarks replay its streams.
 add_subdirectory(tools/flowgen)
 
+# Latency histogram shared by the benchmarks and the load client.
+add_subdirectory(tools/benchsupport)
+
 # Network order entry (protocol, gateway, publisher): its own library, so
 # the engine above stays network-agnostic.
 add_subdirectory(net)
