@@ -52,7 +52,10 @@ inline bool pin_current_thread(int cpu) noexcept {
     return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
 }
 
-// The CPUs the calling thread may run on, ascending.
+// The CPUs the calling thread may run on, ascending. This is the calling
+// thread's own mask: once a thread has pinned itself, it sees only its CPU.
+// So choose CPUs (allowed_cpus, pick_cpus, pick_sibling_cpus) before pinning,
+// or from a thread that is not pinned.
 inline std::vector<int> allowed_cpus() {
     std::vector<int> cpus;
     cpu_set_t set;
