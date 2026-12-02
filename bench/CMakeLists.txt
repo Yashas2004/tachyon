@@ -42,3 +42,12 @@ foreach(order_align 40 64)
     endif()
     tachyon_set_warnings(${target})
 endforeach()
+
+# SPSC ring throughput and ping-pong latency (see docs/spsc-ring.md). The
+# benchmark pins its own threads, so run it without taskset.
+add_executable(tachyon_spsc_bench
+    spsc_bench.cpp)
+target_link_libraries(tachyon_spsc_bench PRIVATE
+    tachyon::tachyon
+    benchmark::benchmark)
+tachyon_set_warnings(tachyon_spsc_bench)
