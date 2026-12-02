@@ -15,9 +15,10 @@
 // single-threaded (price-time priority is a total order), so everything that
 // is not matching (decoding and validating input, encoding and sending
 // output) moves to other cores, and the book's core does nothing else. The
-// price is two cross-core handoffs per command, each a few hundred ns on
-// this hardware (docs/spsc-ring.md), traded for a book thread whose caches
-// hold only the book.
+// price is two cross-core handoffs per command (~100 ns each one way on
+// this hardware, docs/spsc-ring.md) and about 4x less throughput than
+// matching on one thread (docs/pipeline.md), traded for a book thread whose
+// caches hold only the book.
 //
 // Hot loops: no allocation, no locks, no exceptions, no virtual calls. The
 // source and handler are template parameters, so their calls are direct and
