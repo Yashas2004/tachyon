@@ -1,5 +1,5 @@
-// Proves the order book, and the threaded pipeline around it, never
-// allocate after construction.
+// Proves the order book, the threaded pipeline around it, and the TCP
+// server around that, never allocate after construction.
 //
 // This file replaces the global operator new/delete for the whole test
 // executable, which is why it is built as its own executable: the counting
@@ -10,12 +10,23 @@
 // What this does not see: direct malloc calls. The book is C++ and its only
 // allocations are std::vector storage, which goes through operator new.
 
+#include "flowgen/flowgen.hpp"
 #include "tachyon/cpu.hpp"
+#include "tachyon/net/codec.hpp"
+#include "tachyon/net/frame_assembler.hpp"
+#include "tachyon/net/protocol.hpp"
+#include "tachyon/net/server.hpp"
 #include "tachyon/order_book.hpp"
 #include "tachyon/pipeline.hpp"
 #include "tachyon/pipeline_messages.hpp"
 
 #include <gtest/gtest.h>
+
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <array>
 #include <atomic>
@@ -25,7 +36,9 @@
 #include <memory>
 #include <new>
 #include <random>
+#include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -409,6 +422,206 @@ TEST(AllocationTest, PipelineAllocatesNothingAfterStart) {
     EXPECT_EQ(pipeline.stats().commands, kMeasuredOps);
     EXPECT_EQ(handler.messages, pipeline.stats().events + 1);
     EXPECT_GT(handler.fills, 100'000U) << "the stream must exercise matching";
+}
+
+// ---- The TCP server ----
+
+constexpr std::size_t kServerOps = 200'000;
+constexpr std::uint64_t kBarrierCoid = net::kMaxClientOrderId;
+
+template <typename M>
+void append(std::vector<std::byte>& out, M message, std::uint32_t& seq) {
+    net::stamp_header(message, seq++);
+    std::array<std::byte, sizeof(M)> bytes{};
+    (void)net::write_message(message, bytes);
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
+
+// A whole session's requests, encoded up front: Logon, the flow, a barrier
+// (a Cancel of an id never used, whose Rejected marks the end of the
+// flow's reports), and Logout.
+std::vector<std::byte> session_bytes(const std::vector<Command>& commands) {
+    std::vector<std::byte> out;
+    std::uint32_t seq = 1;
+    append(out, net::Logon{}, seq);
+    for (const Command& c : commands) {
+        const std::uint8_t side = c.side == Side::Buy ? net::kSideBuy : net::kSideSell;
+        if (c.type == CommandType::AddLimit) {
+            net::NewLimit m;
+            m.coid = c.id;
+            m.price = c.price;
+            m.qty = c.qty;
+            m.side = side;
+            append(out, m, seq);
+        } else if (c.type == CommandType::AddMarket) {
+            net::NewMarket m;
+            m.coid = c.id;
+            m.qty = c.qty;
+            m.side = side;
+            append(out, m, seq);
+        } else if (c.type == CommandType::Cancel) {
+            net::Cancel m;
+            m.coid = c.id;
+            append(out, m, seq);
+        } else {
+            net::Reduce m;
+            m.coid = c.id;
+            m.reduce_by = c.qty;
+            append(out, m, seq);
+        }
+    }
+    net::Cancel barrier;
+    barrier.coid = kBarrierCoid;
+    append(out, barrier, seq);
+    append(out, net::Logout{}, seq);
+    return out;
+}
+
+// What the raw client saw. Plain fields: written by the client thread,
+// read after it is joined.
+struct ClientResult {
+    bool connected = false;
+    bool io_error = false;
+    bool barrier_seen = false;
+    bool malformed = false;
+    std::uint64_t reports = 0;
+    std::uint64_t fills = 0;
+};
+
+// A client that allocates nothing either: it sends pre-encoded bytes and
+// reads into a fixed buffer, interleaving the two with poll() so the
+// server's reports are drained while the requests go out (a client that
+// sent everything first would be dropped as a slow consumer).
+void run_raw_client(std::uint16_t port, std::span<const std::byte> requests,
+                    ClientResult& result) noexcept {
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    const int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 &&
+        errno != EINPROGRESS) {
+        close(fd);
+        return;
+    }
+    result.connected = true;
+
+    static std::array<std::byte, 1 << 16> storage;
+    net::FrameAssembler assembler(storage, net::Direction::ServerToClient);
+    std::size_t sent = 0;
+    for (;;) {
+        pollfd p{fd, static_cast<short>(POLLIN | (sent < requests.size() ? POLLOUT : 0)), 0};
+        if (poll(&p, 1, 10'000) <= 0) {
+            result.io_error = true;  // stalled
+            break;
+        }
+        if ((p.revents & POLLOUT) != 0) {
+            const ssize_t n = send(fd, requests.data() + sent, requests.size() - sent,
+                                   MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n > 0) {
+                sent += static_cast<std::size_t>(n);
+            } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+                result.io_error = true;
+                break;
+            }
+        }
+        if ((p.revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+            continue;
+        }
+        const std::span<std::byte> room = assembler.writable();
+        const ssize_t n = recv(fd, room.data(), room.size(), MSG_DONTWAIT);
+        if (n == 0) {
+            break;  // the server closed the session after Logout
+        }
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EINTR) {
+                result.io_error = true;
+                break;
+            }
+            continue;
+        }
+        assembler.commit(static_cast<std::size_t>(n));
+        for (;;) {
+            const net::FrameAssembler::Next next = assembler.next();
+            if (next.status == net::FrameStatus::Malformed) {
+                result.malformed = true;
+                break;
+            }
+            if (next.status != net::FrameStatus::Complete) {
+                break;
+            }
+            ++result.reports;
+            if (next.type == net::MsgType::Fill) {
+                ++result.fills;
+            } else if (next.type == net::MsgType::Rejected &&
+                       net::read_message<net::Rejected>(next.frame).coid == kBarrierCoid) {
+                result.barrier_seen = true;
+            }
+        }
+        assembler.compact();
+    }
+    close(fd);
+}
+
+TEST(AllocationTest, ServerAllocatesNothingForAWholeSession) {
+    // Everything allocated up front: the order flow, its encoding, the
+    // server, and the client thread (parked until the counter is armed).
+    std::vector<Command> commands;
+    commands.reserve(kServerOps);
+    {
+        flowgen::FlowGenerator generator(flowgen::FlowConfig{});
+        for (std::size_t i = 0; i < kServerOps; ++i) {
+            commands.push_back(generator.next());
+        }
+    }
+    const std::vector<std::byte> requests = session_bytes(commands);
+
+    net::ServerConfig config;
+    const std::vector<int> cpus = pick_cpus(3);
+    if (cpus.size() == 3) {
+        config.gateway_cpu = cpus[0];
+        config.book_cpu = cpus[1];
+        config.publisher_cpu = cpus[2];
+    }
+    net::Server server(config);
+    ASSERT_TRUE(server.start());
+    server.go();
+
+    std::atomic<bool> client_go{false};
+    ClientResult result;
+    std::thread client([&] {
+        while (!client_go.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        run_raw_client(server.port(), requests, result);
+    });
+
+    // The window covers the session's whole life on the server: accept,
+    // Logon, the flow, Logout, and the publisher's close and release.
+    std::uint64_t allocations = 0;
+    {
+        AllocationCounter counter;
+        client_go.store(true, std::memory_order_release);
+        client.join();
+        // The client saw the close; give the publisher's close-out (fd,
+        // slot, number release) time to finish inside the window too.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        allocations = counter.stop();
+    }
+    server.request_stop();
+    server.join();
+
+    EXPECT_EQ(allocations, 0U);
+    EXPECT_TRUE(result.connected);
+    EXPECT_FALSE(result.io_error);
+    EXPECT_FALSE(result.malformed);
+    EXPECT_TRUE(result.barrier_seen);
+    EXPECT_GT(result.fills, 10'000U) << "the stream must exercise matching";
+    EXPECT_EQ(server.gateway_stats().commands, kServerOps + 1);  // + the barrier
+    EXPECT_EQ(server.publisher_stats().sessions_closed, 1U);
+    EXPECT_EQ(server.publisher_stats().slow_consumer_drops, 0U);
 }
 
 }  // namespace

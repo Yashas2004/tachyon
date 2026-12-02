@@ -103,6 +103,8 @@ if(NOT TACHYON_SANITIZER STREQUAL "tsan")
         alloc_test.cpp)
     target_link_libraries(tachyon_alloc_tests PRIVATE
         tachyon::tachyon
+        tachyon::flowgen
+        tachyon::net
         GTest::gtest_main)
     tachyon_set_warnings(tachyon_alloc_tests)
     gtest_discover_tests(tachyon_alloc_tests)
