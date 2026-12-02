@@ -71,4 +71,7 @@ jobs:
       # for the numbers to mean anything, so they are not checked.
       - name: Benchmark smoke run
         if: matrix.preset == 'release'
-        run: ./build/release/bench/tachyon_bench --benchmark_min_time=0.01s
+        run: |
+          ./build/release/bench/tachyon_bench --benchmark_min_time=0.01s
+          ./build/release/bench/tachyon_layout_bench_40 --benchmark_min_time=0.01s
+          ./build/release/bench/tachyon_layout_bench_64 --benchmark_min_time=0.01s
