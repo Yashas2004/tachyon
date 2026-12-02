@@ -96,6 +96,48 @@ public:
         return Status::Ok;
     }
 
+    // Removes a resting order. O(1): the id lookup finds the order and the
+    // intrusive links unlink it from anywhere in its level's queue.
+    [[nodiscard]] Status cancel(OrderId id) noexcept {
+        Order* order = find_live(id);
+        if (order == nullptr) {
+            sink_.on_event(Event::rejected(id, Status::UnknownOrderId, Side::Buy, 0, 0));
+            return Status::UnknownOrderId;
+        }
+        sink_.on_event(Event::cancelled(order->id, order->side, order->price, order->qty));
+        remove_resting(*order);
+        return Status::Ok;
+    }
+
+    // Lowers a resting order's quantity by `reduce_by` in place, so it keeps
+    // its position in the queue (only a quantity increase would have to lose
+    // time priority). Reducing by the whole remaining quantity or more
+    // removes the order, as a cancel does.
+    //
+    // Checked in this order: ZeroQuantity, UnknownOrderId.
+    [[nodiscard]] Status reduce(OrderId id, Qty reduce_by) noexcept {
+        Order* order = find_live(id);
+        Status status = Status::Ok;
+        if (reduce_by == 0) {
+            status = Status::ZeroQuantity;
+        } else if (order == nullptr) {
+            status = Status::UnknownOrderId;
+        }
+        if (status != Status::Ok) {
+            sink_.on_event(Event::rejected(id, status, Side::Buy, 0, reduce_by));
+            return status;
+        }
+
+        if (reduce_by >= order->qty) {
+            sink_.on_event(Event::cancelled(order->id, order->side, order->price, order->qty));
+            remove_resting(*order);
+            return Status::Ok;
+        }
+        level_at(order->side, to_index(order->price)).reduce(*order, reduce_by);
+        sink_.on_event(Event::reduced(order->id, order->side, order->price, order->qty));
+        return Status::Ok;
+    }
+
     // ---- Read-only queries (tests, benchmarks, market data) ----
 
     [[nodiscard]] std::optional<Price> best_bid() const noexcept { return best_price(Side::Buy); }
@@ -196,6 +238,13 @@ private:
         return index < current;
     }
 
+    [[nodiscard]] Order* find_live(OrderId id) noexcept {
+        if (id >= by_id_.size()) {
+            return nullptr;
+        }
+        return by_id_[id];
+    }
+
     [[nodiscard]] Status check_new_id(OrderId id) const noexcept {
         if (id >= by_id_.size()) {
             return Status::OrderIdOutOfRange;
@@ -265,6 +314,18 @@ private:
         level.push_back(order);
         by_id_[id] = &order;
         ++live_orders_;
+    }
+
+    // Takes a resting order out of the book (cancel, or reduce to zero),
+    // moving the best price if its level empties.
+    void remove_resting(Order& order) noexcept {
+        const std::int64_t index = to_index(order.price);
+        PriceLevel& level = level_at(order.side, index);
+        level.remove(order);
+        if (level.empty()) {
+            level_emptied(order.side, index);
+        }
+        release(order);
     }
 
     // Forgets an order that has left the book (filled or cancelled). Its id
