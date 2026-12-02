@@ -27,6 +27,15 @@
       }
     },
     {
+      "name": "profile",
+      "displayName": "Profile",
+      "description": "Release flags plus frame pointers and debug info, so perf can unwind reliable call stacks (see docs/profiling.md)",
+      "inherits": "release",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS": "-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -g"
+      }
+    },
+    {
       "name": "debug",
       "displayName": "Debug (ASan + UBSan)",
       "description": "Debug build instrumented with AddressSanitizer and UndefinedBehaviorSanitizer",
@@ -57,6 +66,10 @@
       "configurePreset": "release"
     },
     {
+      "name": "profile",
+      "configurePreset": "profile"
+    },
+    {
       "name": "debug",
       "configurePreset": "debug"
     },
@@ -80,6 +93,11 @@
       "name": "release",
       "inherits": "base",
       "configurePreset": "release"
+    },
+    {
+      "name": "profile",
+      "inherits": "base",
+      "configurePreset": "profile"
     },
     {
       "name": "debug",
