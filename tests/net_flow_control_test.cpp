@@ -1,0 +1,159 @@
+// Flow control at both ends of the server:
+//
+//   - outbound: a client that stops reading is disconnected (slow-consumer
+//     policy, publisher.hpp), and other sessions are unaffected;
+//   - inbound: when the command ring backs up, the gateway stops reading
+//     (high/low-water marks, gateway.hpp) instead of spinning on a full
+//     ring, and nothing is lost or reordered.
+
+#include "tachyon/net/gateway.hpp"
+#include "tachyon/net/publisher.hpp"
+#include "tachyon/net/server.hpp"
+#include "tachyon/net/shared_state.hpp"
+#include "tachyon/pipeline.hpp"
+
+#include "net_test_client.hpp"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+#include <vector>
+
+namespace tachyon::net::test {
+namespace {
+
+TEST(NetFlowControl, ClientThatStopsReadingIsDisconnectedAndOthersCarryOn) {
+    ServerConfig config;
+    config.book = BookConfig{0, 1000, 64};
+    config.max_sessions = 4;
+    config.publisher.send_buffer_bytes = 16 * 1024;
+    Server server(config);
+    server.start();
+    server.go();
+
+    TestClient fast(server.port());
+    TestClient slow(server.port(), 4096);  // small receive window
+    ASSERT_TRUE(try_logon(fast).has_value());
+    ASSERT_TRUE(try_logon(slow).has_value());
+
+    // `slow` keeps sending and never reads: each Cancel of an unknown id
+    // earns a 24-byte Rejected. Once its socket buffers and then the
+    // publisher's send buffer are full, the publisher drops it; its next
+    // sends fail.
+    std::atomic<std::uint64_t> slow_sent{0};
+    std::thread flood([&] {
+        Cancel cancel;
+        cancel.coid = 1;
+        for (std::uint64_t i = 0; i < 2'000'000; ++i) {
+            if (!slow.send(cancel)) {
+                return;
+            }
+            slow_sent.store(i + 1, std::memory_order_relaxed);
+        }
+    });
+
+    // Meanwhile `fast` gets every one of its reports, in order.
+    constexpr std::uint64_t kFast = 2000;
+    std::uint64_t in_order = 0;
+    for (std::uint64_t coid = 1; coid <= kFast; ++coid) {
+        Cancel cancel;
+        cancel.coid = coid;
+        ASSERT_TRUE(fast.send(cancel));
+        const std::vector<Report> r = fast.read(1);
+        ASSERT_EQ(r.size(), 1U);
+        if (r[0].type == MsgType::Rejected && r[0].as<Rejected>().coid == coid) {
+            ++in_order;
+        }
+    }
+    EXPECT_EQ(in_order, kFast);
+
+    flood.join();
+    // Measured: ~80K requests (~1.9 MB of reports, nearly all of it held in
+    // the two kernel socket buffers) before the drop.
+    EXPECT_LT(slow_sent.load(), 2'000'000U) << "never disconnected";
+    server.request_stop();
+    server.join();
+    EXPECT_EQ(server.publisher_stats().slow_consumer_drops, 1U);
+}
+
+// The real publisher behind a deliberate delay per message, so the book
+// outruns it: the event ring fills, the book stalls, the command ring fills
+// behind it, and the gateway has to hold off.
+class SlowPublisher {
+public:
+    SlowPublisher(const PublisherConfig& config, SharedSessionState& shared)
+        : publisher_(config, shared) {}
+
+    void on_message(const Outbound& message) noexcept {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(2);
+        while (std::chrono::steady_clock::now() < until) {
+        }
+        publisher_.on_message(message);
+    }
+    void on_batch_end() noexcept { publisher_.on_batch_end(); }
+    void on_idle() noexcept { publisher_.on_idle(); }
+
+private:
+    ReportPublisher publisher_;
+};
+
+TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
+    constexpr std::size_t kMaxOrders = 64;
+    SharedSessionState shared(4, 8);
+    GatewayConfig gateway_config;
+    gateway_config.high_water = 48;  // of a 64-slot command ring
+    gateway_config.low_water = 16;
+    TcpGateway gateway(gateway_config, shared);
+    PublisherConfig publisher_config;
+    publisher_config.max_orders = kMaxOrders;
+    publisher_config.send_buffer_bytes = std::size_t{1} << 20;
+    SlowPublisher publisher(publisher_config, shared);
+    PipelineConfig pipeline_config;
+    pipeline_config.book = BookConfig{0, 1000, kMaxOrders};
+    Pipeline<TcpGateway, SlowPublisher, 64, 64> pipeline(pipeline_config, gateway, publisher);
+    pipeline.start();
+    pipeline.go();
+
+    TestClient client(gateway.port());
+    ASSERT_TRUE(try_logon(client).has_value());
+
+    // A burst, sent from another thread while this one reads.
+    constexpr std::uint64_t kBurst = 20'000;
+    std::thread sender([&] {
+        Cancel cancel;
+        for (std::uint64_t coid = 1; coid <= kBurst; ++coid) {
+            cancel.coid = coid;
+            if (!client.send(cancel)) {
+                return;
+            }
+        }
+    });
+    std::uint64_t in_order = 0;
+    std::uint64_t received = 0;
+    while (received < kBurst) {
+        const std::vector<Report> r = client.read(1);
+        if (r.empty()) {
+            break;
+        }
+        ++received;
+        if (r[0].type == MsgType::Rejected && r[0].as<Rejected>().coid == received) {
+            ++in_order;
+        }
+    }
+    sender.join();
+    gateway.request_stop();
+    pipeline.join();
+
+    EXPECT_EQ(received, kBurst);
+    EXPECT_EQ(in_order, kBurst);
+    EXPECT_GT(gateway.stats().pauses, 0U);
+    EXPECT_GT(gateway.stats().paused_ns, 0U);
+    // The marks kept the gateway off a full ring.
+    EXPECT_EQ(pipeline.stats().cmd_ring_full_spins, 0U);
+}
+
+}  // namespace
+}  // namespace tachyon::net::test
