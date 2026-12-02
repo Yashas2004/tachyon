@@ -19,6 +19,7 @@ include(GoogleTest)
 add_executable(tachyon_tests
     cpu_test.cpp
     flowgen_test.cpp
+    net_protocol_test.cpp
     order_book_fuzz_test.cpp
     order_book_test.cpp
     order_id_map_test.cpp
@@ -29,6 +30,7 @@ add_executable(tachyon_tests
 target_link_libraries(tachyon_tests PRIVATE
     tachyon::tachyon
     tachyon::flowgen
+    tachyon::net
     GTest::gtest_main)
 tachyon_set_warnings(tachyon_tests)
 

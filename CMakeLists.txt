@@ -64,6 +64,10 @@ tachyon_set_warnings(tachyon)
 # check its determinism and the benchmarks replay its streams.
 add_subdirectory(tools/flowgen)
 
+# Network order entry (protocol, gateway, publisher): its own library, so
+# the engine above stays network-agnostic.
+add_subdirectory(net)
+
 if(TACHYON_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
