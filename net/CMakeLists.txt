@@ -5,7 +5,8 @@
 # depends on tachyon, never the other way round, and nothing under include/
 # includes a net header.
 add_library(tachyon_net STATIC
-    src/gateway.cpp)
+    src/gateway.cpp
+    src/publisher.cpp)
 add_library(tachyon::net ALIAS tachyon_net)
 target_include_directories(tachyon_net PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(tachyon_net PUBLIC tachyon::tachyon)
