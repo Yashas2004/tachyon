@@ -2,6 +2,7 @@
 
 #include "tachyon/events.hpp"
 #include "tachyon/order.hpp"
+#include "tachyon/order_pool.hpp"
 #include "tachyon/price_level.hpp"
 #include "tachyon/types.hpp"
 
@@ -53,7 +54,7 @@ public:
           max_price_(config.max_price),
           num_levels_(checked_level_count(config)),
           by_id_(config.max_orders, nullptr),
-          slots_(config.max_orders) {
+          pool_(config.max_orders) {
         for (std::vector<PriceLevel>& ladder : ladders_) {
             ladder.assign(static_cast<std::size_t>(num_levels_), PriceLevel{});
         }
@@ -330,10 +331,12 @@ private:
 
     // Places the unfilled remainder of an order at the back of its level.
     void rest(OrderId id, Side side, std::int64_t index, Qty qty) noexcept {
-        // Phase 1 storage: id i always lives in slots_[i]. Phase 2 replaces
-        // slots_ with a pool allocator, so storage no longer depends on ids
-        // being dense and bounded; by_id_ stays as the O(1) lookup.
-        Order& order = slots_[id];
+        // Storage comes from the pool, independent of the id. While ids are
+        // dense and below max_orders the pool has a slot for every live id,
+        // so it cannot run out here.
+        Order* slot = pool_.acquire();
+        assert(slot != nullptr);
+        Order& order = *slot;
         order.id = id;
         order.side = side;
         order.price = to_price(index);
@@ -365,11 +368,13 @@ private:
         release(order);
     }
 
-    // Forgets an order that has left the book (filled or cancelled). Its id
-    // can be reused from now on.
+    // Forgets an order that has left the book (filled or cancelled) and
+    // returns its slot to the pool. Its id can be reused from now on. The
+    // order must already be unlinked from its level.
     void release(Order& order) noexcept {
         by_id_[order.id] = nullptr;
         --live_orders_;
+        pool_.release(order);
     }
 
     // Must be called right after the level at `index` on `side` becomes
@@ -434,8 +439,8 @@ private:
     // id -> live order, nullptr when the id is not live. Pre-sized, so cancel
     // and reduce look an order up in O(1) without hashing.
     std::vector<Order*> by_id_;
-    // Phase 1 order storage (see rest()). Replaced by a pool in Phase 2.
-    std::vector<Order> slots_;
+    // Storage for every resting order: max_orders slots, allocated up front.
+    OrderPool pool_;
     std::size_t live_orders_ = 0;
 };
 
