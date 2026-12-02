@@ -33,7 +33,8 @@ add_executable(tachyon_tests
     order_pool_test.cpp
     pipeline_messages_test.cpp
     pipeline_test.cpp
-    spsc_ring_test.cpp)
+    spsc_ring_test.cpp
+    tsc_clock_test.cpp)
 target_link_libraries(tachyon_tests PRIVATE
     tachyon::tachyon
     tachyon::bench_support

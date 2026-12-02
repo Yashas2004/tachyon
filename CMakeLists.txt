@@ -51,6 +51,7 @@ endif()
 # indirection, no -fPIC, no symbol interposition blocking inlining), and LTO
 # can optimize across it if we enable it later.
 add_library(tachyon STATIC
+    src/clock.cpp
     src/order_book.cpp
     src/version.cpp)
 add_library(tachyon::tachyon ALIAS tachyon)
