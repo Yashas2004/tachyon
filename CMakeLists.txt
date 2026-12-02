@@ -60,6 +60,10 @@ target_compile_definitions(tachyon PRIVATE
     TACHYON_VERSION_STRING="${PROJECT_VERSION}")
 tachyon_set_warnings(tachyon)
 
+# Order-flow generator (library + CLI). Built in every preset: the tests
+# check its determinism and the benchmarks replay its streams.
+add_subdirectory(tools/flowgen)
+
 if(TACHYON_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
