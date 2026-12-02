@@ -1,0 +1,132 @@
+// tachyon_server: the order entry server (net/include/tachyon/net/server.hpp).
+//
+//   tachyon_server [--port P] [--any-address] [--sessions N] [--max-orders N]
+//                  [--pin | --cpus G,B,P]
+//
+// Prints "listening on port P" once it accepts connections, runs until
+// SIGINT or SIGTERM, then drains, joins and prints its counters.
+//
+// --pin picks three CPUs on distinct physical cores; --cpus names them
+// (gateway, book, publisher). Unpinned by default.
+
+#include "tachyon/cpu.hpp"
+#include "tachyon/net/server.hpp"
+
+#include <signal.h>
+
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <vector>
+
+namespace {
+
+int usage(const char* program) {
+    std::fprintf(stderr,
+                 "usage: %s [--port P] [--any-address] [--sessions N] [--max-orders N] "
+                 "[--pin | --cpus G,B,P]\n",
+                 program);
+    return 2;
+}
+
+void print_stats(const tachyon::net::Server& server) {
+    const tachyon::net::GatewayStats& g = server.gateway_stats();
+    const tachyon::net::PublisherStats& p = server.publisher_stats();
+    const tachyon::PipelineStats& s = server.pipeline_stats();
+    std::printf("gateway   accepted %" PRIu64 ", logons %" PRIu64 ", refused (slot %" PRIu64
+                ", number %" PRIu64 ")\n",
+                g.accepted, g.logons, g.refused_no_slot, g.refused_no_number);
+    std::printf("          frames %" PRIu64 ", commands %" PRIu64 ", gateway rejects %" PRIu64
+                "\n",
+                g.frames, g.commands, g.gateway_rejects);
+    std::printf("          closed: logout %" PRIu64 ", eof %" PRIu64 ", malformed %" PRIu64
+                ", protocol %" PRIu64 "\n",
+                g.closed_logout, g.closed_eof, g.closed_malformed, g.closed_protocol);
+    std::printf("          backpressure: %" PRIu64 " pauses, %.3f ms paused\n", g.pauses,
+                static_cast<double>(g.paused_ns) / 1e6);
+    std::printf("book      commands %" PRIu64 ", events %" PRIu64 ", cmd ring full spins %" PRIu64
+                "\n",
+                s.commands, s.events, s.cmd_ring_full_spins);
+    std::printf("publisher reports %" PRIu64 " (dropped %" PRIu64 "), %" PRIu64 " bytes in %" PRIu64
+                " sends, %" PRIu64 " would-block\n",
+                p.reports, p.dropped, p.bytes_sent, p.sends, p.would_block);
+    std::printf("          sessions opened %" PRIu64 ", closed %" PRIu64
+                ", slow-consumer drops %" PRIu64 ", send errors %" PRIu64 "\n",
+                p.sessions_opened, p.sessions_closed, p.slow_consumer_drops, p.send_errors);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    tachyon::net::ServerConfig config;
+    bool pin = false;
+    std::vector<int> cpus;
+    for (int i = 1; i < argc; ++i) {
+        const bool has_value = i + 1 < argc;
+        if (std::strcmp(argv[i], "--port") == 0 && has_value) {
+            config.gateway.port = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (std::strcmp(argv[i], "--any-address") == 0) {
+            config.gateway.loopback_only = false;
+        } else if (std::strcmp(argv[i], "--sessions") == 0 && has_value) {
+            config.max_sessions = std::strtoull(argv[++i], nullptr, 0);
+        } else if (std::strcmp(argv[i], "--max-orders") == 0 && has_value) {
+            config.book.max_orders = std::strtoull(argv[++i], nullptr, 0);
+        } else if (std::strcmp(argv[i], "--pin") == 0) {
+            pin = true;
+        } else if (std::strcmp(argv[i], "--cpus") == 0 && has_value) {
+            int g = -1;
+            int b = -1;
+            int p = -1;
+            if (std::sscanf(argv[++i], "%d,%d,%d", &g, &b, &p) != 3) {
+                return usage(argv[0]);
+            }
+            cpus = {g, b, p};
+        } else {
+            return usage(argv[0]);
+        }
+    }
+    if (pin && cpus.empty()) {
+        cpus = tachyon::pick_cpus(3);
+        if (cpus.size() < 3) {
+            std::fprintf(stderr, "--pin: fewer than 3 CPUs available\n");
+            return 1;
+        }
+    }
+    if (!cpus.empty()) {
+        config.gateway_cpu = cpus[0];
+        config.book_cpu = cpus[1];
+        config.publisher_cpu = cpus[2];
+    }
+
+    // Block SIGINT and SIGTERM before any thread exists, so every thread
+    // inherits the mask and only sigwait() below ever sees them: no signal
+    // handler runs on a pipeline thread mid-operation.
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+
+    try {
+        tachyon::net::Server server(config);
+        if (!server.start()) {
+            std::fprintf(stderr, "warning: could not pin every thread\n");
+        }
+        server.go();
+        std::printf("listening on port %u\n", static_cast<unsigned>(server.port()));
+        std::fflush(stdout);
+
+        int received = 0;
+        sigwait(&signals, &received);
+        server.request_stop();
+        server.join();
+        std::printf("\nstopped by signal %d\n", received);
+        print_stats(server);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "tachyon_server: %s\n", error.what());
+        return 1;
+    }
+    return 0;
+}

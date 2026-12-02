@@ -22,6 +22,7 @@ add_executable(tachyon_tests
     net_framing_fuzz_test.cpp
     net_gateway_test.cpp
     net_publisher_test.cpp
+    net_server_test.cpp
     net_protocol_test.cpp
     order_book_fuzz_test.cpp
     order_book_test.cpp
