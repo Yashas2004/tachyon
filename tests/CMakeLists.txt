@@ -44,8 +44,18 @@ elseif(TACHYON_SANITIZER STREQUAL "asan-ubsan")
 else()
     set(spsc_stress_items 100000000)
 endif()
+# Commands per pipeline equivalence case, scaled the same way. The
+# TACHYON_PIPELINE_COMMANDS environment variable overrides this.
+if(TACHYON_SANITIZER STREQUAL "tsan")
+    set(pipeline_test_commands 50000)
+elseif(TACHYON_SANITIZER STREQUAL "asan-ubsan")
+    set(pipeline_test_commands 100000)
+else()
+    set(pipeline_test_commands 1000000)
+endif()
 target_compile_definitions(tachyon_tests PRIVATE
-    TACHYON_SPSC_STRESS_ITEMS=${spsc_stress_items})
+    TACHYON_SPSC_STRESS_ITEMS=${spsc_stress_items}
+    TACHYON_PIPELINE_TEST_COMMANDS=${pipeline_test_commands})
 
 # Registers each TEST() as its own ctest entry, so failures are reported per
 # test and `ctest -R` can select individual cases.
