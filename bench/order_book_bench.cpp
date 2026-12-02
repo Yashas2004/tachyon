@@ -39,10 +39,23 @@ using Book = tachyon::OrderBook<CountingSink>;
 constexpr Price kMinPrice = 0;
 constexpr Price kMaxPrice = 4095;
 constexpr Price kMid = 2048;
-constexpr std::size_t kMaxOrders = std::size_t{1} << 20;
 constexpr int kDepthLevels = 50;
 constexpr int kOrdersPerLevel = 5;
 constexpr Qty kDepthQty = 100;
+constexpr std::size_t kDepthOrders = 2 * kDepthLevels * kOrdersPerLevel;  // 500
+
+// Capacity (max_orders) for a benchmark whose book never holds more than
+// `peak` orders at once: a small multiple of the peak, as a production book
+// would be sized from its expected maximum.
+//
+// Why not just a huge capacity: max_orders also sizes the id map, at
+// 2 x max_orders slots x 16 bytes. These benchmarks used max_orders = 2^20,
+// a 32 MB map for at most ~4.6K live orders. The hash spreads even
+// consecutive ids over the whole table, so nearly every lookup touched a
+// different cold line: Phase 2 measured BM_AddCrossing at 13.4 ns with the
+// 32 MB map versus 7.0 ns with an 8192-order one. An oversized capacity
+// benchmarks cache misses that a correctly sized book never has.
+constexpr std::size_t capacity_for(std::size_t peak) { return 2 * peak; }
 
 // Background depth: kDepthLevels levels per side with kOrdersPerLevel
 // orders each. Bids sit at kMid-1 and below, asks at kMid+1 and above, so
@@ -66,7 +79,8 @@ OrderId populate(Book& book) {
 // cancel unlinks it from the tail, so no level empties and no scan runs.
 void BM_AddCancel(benchmark::State& state) {
     CountingSink sink;
-    Book book(BookConfig{kMinPrice, kMaxPrice, kMaxOrders}, sink);
+    // Peak: the depth plus the one order added and cancelled each iteration.
+    Book book(BookConfig{kMinPrice, kMaxPrice, capacity_for(kDepthOrders + 1)}, sink);
     const OrderId first_id = populate(book);
 
     // Precomputed requests within the top 10 levels of each side, so the timed
@@ -121,7 +135,8 @@ void BM_AddCrossing(benchmark::State& state) {
     constexpr Qty kQty = 10;
 
     CountingSink sink;
-    Book book(BookConfig{kMinPrice, kMaxPrice, kMaxOrders}, sink);
+    // Peak: the depth plus a full batch of makers. Takers never rest.
+    Book book(BookConfig{kMinPrice, kMaxPrice, capacity_for(kDepthOrders + kBatch)}, sink);
     const OrderId maker_base = populate(book);
     const OrderId taker_base = maker_base + kBatch;
 
