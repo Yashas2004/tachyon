@@ -29,3 +29,21 @@ tachyon_set_warnings(tachyon_tests)
 # Registers each TEST() as its own ctest entry, so failures are reported per
 # test and `ctest -R` can select individual cases.
 gtest_discover_tests(tachyon_tests)
+
+# Separate executable: it replaces the global operator new/delete with
+# counting versions, which must not apply to the main test binary.
+#
+# Not built under TSan: Clang's static TSan runtime links its own
+# operator new/delete as a whole archive, so replacing them is a duplicate
+# symbol error. The test is single-threaded, so TSan would have nothing to
+# check in it anyway. It runs in release (the optimized code that ships) and
+# under ASan+UBSan.
+if(NOT TACHYON_SANITIZER STREQUAL "tsan")
+    add_executable(tachyon_alloc_tests
+        alloc_test.cpp)
+    target_link_libraries(tachyon_alloc_tests PRIVATE
+        tachyon::tachyon
+        GTest::gtest_main)
+    tachyon_set_warnings(tachyon_alloc_tests)
+    gtest_discover_tests(tachyon_alloc_tests)
+endif()
