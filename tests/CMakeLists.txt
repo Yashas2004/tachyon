@@ -22,6 +22,7 @@ add_executable(tachyon_tests
     order_book_test.cpp
     order_id_map_test.cpp
     order_pool_test.cpp
+    pipeline_messages_test.cpp
     spsc_ring_stress_test.cpp
     spsc_ring_test.cpp)
 target_link_libraries(tachyon_tests PRIVATE
