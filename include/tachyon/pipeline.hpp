@@ -33,6 +33,7 @@
 // dropped command is a lost order, and a dropped event is a trade the
 // client never hears about.
 
+#include "tachyon/clock.hpp"
 #include "tachyon/cpu.hpp"
 #include "tachyon/events.hpp"
 #include "tachyon/order_book.hpp"
@@ -43,7 +44,6 @@
 #include <atomic>
 #include <bit>
 #include <cassert>
-#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -127,17 +127,6 @@ template <typename S>
 concept AcceptsBacklogProbe = requires(S& source, const BacklogProbe& probe) {
     { source.attach(probe) } noexcept;
 };
-
-// steady_clock in nanoseconds. On Linux x86 this is a vDSO call that reads
-// the TSC: no system call, but ~15-18 ns on this machine (docs/spsc-ring.md),
-// which is why the pipeline only reads it when asked to (stamp_every).
-// steady_clock is consistent across cores (invariant TSC), so a time taken
-// on the gateway's core can be subtracted from one taken on the publisher's.
-inline std::uint64_t now_ns() noexcept {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::steady_clock::now().time_since_epoch())
-                                          .count());
-}
 
 struct PipelineConfig {
     BookConfig book;
