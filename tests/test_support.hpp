@@ -44,12 +44,19 @@ inline const char* to_string(EventType type) {
     return "?";
 }
 
+inline const char* to_string(OrderType type) {
+    if (type == OrderType::Limit) {
+        return "Limit";
+    }
+    return "Market";
+}
+
 inline void PrintTo(Side side, std::ostream* os) { *os << to_string(side); }
 inline void PrintTo(Status status, std::ostream* os) { *os << to_string(status); }
 
 inline void PrintTo(const Event& e, std::ostream* os) {
-    *os << to_string(e.type) << "{id=" << e.order_id << " side=" << to_string(e.side)
-        << " price=" << e.price << " qty=" << e.qty;
+    *os << to_string(e.type) << "{id=" << e.order_id << " " << to_string(e.order_type)
+        << " side=" << to_string(e.side) << " price=" << e.price << " qty=" << e.qty;
     if (e.type == EventType::Fill) {
         *os << " maker=" << e.maker_id;
     }

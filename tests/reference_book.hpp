@@ -51,7 +51,7 @@ public:
         }
 
         events.push_back(Event::accepted(id, side, price, qty));
-        const Qty remaining = match(id, side, price, qty);
+        const Qty remaining = match(id, side, OrderType::Limit, price, qty);
         if (remaining > 0) {
             if (side == Side::Buy) {
                 bids[price].push_back(RestingOrder{id, remaining});
@@ -72,14 +72,14 @@ public:
             status = Status::DuplicateOrderId;
         }
         if (status != Status::Ok) {
-            events.push_back(Event::rejected(id, status, side, 0, qty));
+            events.push_back(Event::rejected_market(id, status, side, qty));
             return status;
         }
 
-        events.push_back(Event::accepted(id, side, 0, qty));
-        const Qty remaining = match(id, side, std::nullopt, qty);
+        events.push_back(Event::accepted_market(id, side, qty));
+        const Qty remaining = match(id, side, OrderType::Market, std::nullopt, qty);
         if (remaining > 0) {
-            events.push_back(Event::cancelled(id, side, 0, remaining));
+            events.push_back(Event::cancelled_market(id, side, remaining));
         }
         return Status::Ok;
     }
@@ -215,7 +215,7 @@ private:
     // Trades against the best levels of `levels` (the opposite side) until
     // filled or no longer crossing. No limit means a market order.
     template <typename Levels>
-    Qty match_against(Levels& levels, OrderId taker_id, Side taker_side,
+    Qty match_against(Levels& levels, OrderId taker_id, Side taker_side, OrderType taker_type,
                       std::optional<Price> limit, Qty qty) {
         while (qty > 0 && !levels.empty()) {
             auto best = levels.begin();
@@ -227,7 +227,7 @@ private:
             while (qty > 0 && !queue.empty()) {
                 RestingOrder& maker = queue.front();
                 const Qty fill = std::min(qty, maker.qty);
-                events.push_back(Event::fill(taker_id, maker.id, taker_side, price, fill));
+                events.push_back(Event::fill(taker_id, maker.id, taker_side, price, fill, taker_type));
                 maker.qty -= fill;
                 qty -= fill;
                 if (maker.qty == 0) {
@@ -241,11 +241,12 @@ private:
         return qty;
     }
 
-    Qty match(OrderId taker_id, Side taker_side, std::optional<Price> limit, Qty qty) {
+    Qty match(OrderId taker_id, Side taker_side, OrderType taker_type, std::optional<Price> limit,
+              Qty qty) {
         if (taker_side == Side::Buy) {
-            return match_against(asks, taker_id, taker_side, limit, qty);
+            return match_against(asks, taker_id, taker_side, taker_type, limit, qty);
         }
-        return match_against(bids, taker_id, taker_side, limit, qty);
+        return match_against(bids, taker_id, taker_side, taker_type, limit, qty);
     }
 
     Price min_price_;

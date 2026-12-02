@@ -26,18 +26,26 @@ enum class EventType : std::uint8_t {
 //
 // Fields used by each type (unused fields are zero):
 //   Accepted   order_id, side, price, qty = original quantity
-//              (market orders: price = 0)
 //   Fill       order_id = taker, maker_id = resting order, side = taker side,
 //              price = the resting order's price, qty = filled quantity
 //   Cancelled  order_id, side, price, qty = quantity removed
-//              (market order remainder: price = 0)
 //   Reduced    order_id, side, price, qty = new remaining quantity
 //   Rejected   order_id, status = reason, and side/price/qty echoing the
 //              request (zero where the request had no such field)
+//
+// order_type is the type of the order named by order_id, on every event.
+// When it is Market, `price` carries no information (it is 0) and must not be
+// read as a price: 0 can be a perfectly valid limit price, so only
+// order_type tells a market order's events apart from a limit order at 0.
+// The exception is Fill, whose price is always the trade price. Cancel and
+// reduce only ever touch resting orders, which are always limit orders.
+//
+// order_type sits in what used to be a padding byte, so Event stays 32 bytes.
 struct Event {
     EventType type = EventType::Accepted;
     Side side = Side::Buy;
     Status status = Status::Ok;
+    OrderType order_type = OrderType::Limit;
     Qty qty = 0;
     OrderId order_id = 0;
     OrderId maker_id = 0;
@@ -56,11 +64,20 @@ struct Event {
         return e;
     }
 
+    // A market order's Accepted event: no price.
+    [[nodiscard]] static constexpr Event accepted_market(OrderId id, Side side,
+                                                         Qty qty) noexcept {
+        Event e = accepted(id, side, 0, qty);
+        e.order_type = OrderType::Market;
+        return e;
+    }
+
     [[nodiscard]] static constexpr Event fill(OrderId taker_id, OrderId maker_id,
-                                              Side taker_side, Price price,
-                                              Qty qty) noexcept {
+                                              Side taker_side, Price price, Qty qty,
+                                              OrderType taker_type = OrderType::Limit) noexcept {
         Event e;
         e.type = EventType::Fill;
+        e.order_type = taker_type;
         e.order_id = taker_id;
         e.maker_id = maker_id;
         e.side = taker_side;
@@ -77,6 +94,15 @@ struct Event {
         e.side = side;
         e.price = price;
         e.qty = qty_removed;
+        return e;
+    }
+
+    // The unfilled remainder of a market order, cancelled because a market
+    // order never rests.
+    [[nodiscard]] static constexpr Event cancelled_market(OrderId id, Side side,
+                                                          Qty qty_removed) noexcept {
+        Event e = cancelled(id, side, 0, qty_removed);
+        e.order_type = OrderType::Market;
         return e;
     }
 
@@ -102,10 +128,21 @@ struct Event {
         e.qty = qty;
         return e;
     }
+
+    // A rejected market order: no price.
+    [[nodiscard]] static constexpr Event rejected_market(OrderId id, Status reason, Side side,
+                                                         Qty qty) noexcept {
+        Event e = rejected(id, reason, side, 0, qty);
+        e.order_type = OrderType::Market;
+        return e;
+    }
 };
 
 static_assert(std::is_trivially_copyable_v<Event>);
 static_assert(sizeof(Event) == 32, "Event layout changed: two per cache line no longer holds");
+static_assert(std::is_standard_layout_v<Event>);
+static_assert(offsetof(Event, order_type) == 3, "order_type must stay in the former padding byte");
+static_assert(offsetof(Event, qty) == 4);
 
 // Anything with a noexcept on_event(const Event&) can receive events: a
 // buffer (SpanSink below), a callback wrapper, a counter in a benchmark.

@@ -89,7 +89,7 @@ public:
 
         sink_.on_event(Event::accepted(id, side, price, qty));
         const std::int64_t index = to_index(price);
-        const Qty remaining = match(id, side, index, qty);
+        const Qty remaining = match(id, side, OrderType::Limit, index, qty);
         if (remaining > 0) {
             rest(id, side, index, remaining);
         }
@@ -97,9 +97,9 @@ public:
     }
 
     // Adds a market order: it trades against the opposite side at any price
-    // and never rests. Whatever cannot be filled is cancelled immediately
-    // (Cancelled event, price 0), so a market order on an empty book produces
-    // Accepted followed by Cancelled.
+    // and never rests. Whatever cannot be filled is cancelled immediately, so
+    // a market order on an empty book produces Accepted followed by
+    // Cancelled. Its events carry order_type = Market (see Event).
     //
     // Checked in this order: ZeroQuantity, OrderIdOutOfRange,
     // DuplicateOrderId. Even though a market order never rests, its id must
@@ -112,11 +112,11 @@ public:
             status = check_new_id(id);
         }
         if (status != Status::Ok) {
-            sink_.on_event(Event::rejected(id, status, side, 0, qty));
+            sink_.on_event(Event::rejected_market(id, status, side, qty));
             return status;
         }
 
-        sink_.on_event(Event::accepted(id, side, 0, qty));
+        sink_.on_event(Event::accepted_market(id, side, qty));
         // A market order is matched as a limit order at the worst price the
         // book can hold, so it may trade at every level in range and the
         // matching loop needs no special case.
@@ -124,9 +124,9 @@ public:
         if (side == Side::Buy) {
             limit_index = num_levels_ - 1;  // buy: willing to pay up to max_price
         }
-        const Qty remaining = match(id, side, limit_index, qty);
+        const Qty remaining = match(id, side, OrderType::Market, limit_index, qty);
         if (remaining > 0) {
-            sink_.on_event(Event::cancelled(id, side, 0, remaining));
+            sink_.on_event(Event::cancelled_market(id, side, remaining));
         }
         return Status::Ok;
     }
@@ -297,7 +297,8 @@ private:
     // the resting order's price. Stops when the incoming order is filled or
     // the opposite best no longer crosses `limit_index`. Returns the
     // unfilled quantity.
-    Qty match(OrderId taker_id, Side taker_side, std::int64_t limit_index, Qty qty) noexcept {
+    Qty match(OrderId taker_id, Side taker_side, OrderType taker_type, std::int64_t limit_index,
+              Qty qty) noexcept {
         const Side maker_side = opposite(taker_side);
         while (qty > 0) {
             const std::int64_t best_index = best(maker_side);
@@ -312,7 +313,8 @@ private:
                 const Qty fill = std::min(qty, maker.qty);
                 level.reduce(maker, fill);
                 qty -= fill;
-                sink_.on_event(Event::fill(taker_id, maker.id, taker_side, trade_price, fill));
+                sink_.on_event(
+                    Event::fill(taker_id, maker.id, taker_side, trade_price, fill, taker_type));
                 if (maker.qty == 0) {
                     level.remove(maker);
                     release(maker);

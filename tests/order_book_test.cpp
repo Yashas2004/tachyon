@@ -277,8 +277,8 @@ TEST_F(OrderBookTest, ReduceByRemainingOrMoreRemovesOrder) {
 TEST_F(OrderBookTest, MarketOrderOnEmptyBookCancelsRemainder) {
     EXPECT_EQ(book.add_market(1, Side::Buy, 10), Status::Ok);
 
-    EXPECT_EQ(sink.take(), (Events{Event::accepted(1, Side::Buy, 0, 10),
-                                   Event::cancelled(1, Side::Buy, 0, 10)}));
+    EXPECT_EQ(sink.take(), (Events{Event::accepted_market(1, Side::Buy, 10),
+                                   Event::cancelled_market(1, Side::Buy, 10)}));
     EXPECT_EQ(book.best_bid(), std::nullopt);
     EXPECT_EQ(book.find(1), nullptr);
     EXPECT_EQ(book.live_orders(), 0U);
@@ -290,10 +290,10 @@ TEST_F(OrderBookTest, MarketOrderOnThinBookFillsAvailableAndCancelsRest) {
 
     EXPECT_EQ(book.add_market(3, Side::Sell, 10), Status::Ok);
 
-    EXPECT_EQ(sink.take(), (Events{Event::accepted(3, Side::Sell, 0, 10),
-                                   Event::fill(3, 1, Side::Sell, 150, 3),
-                                   Event::fill(3, 2, Side::Sell, kMinPrice, 4),
-                                   Event::cancelled(3, Side::Sell, 0, 3)}));
+    EXPECT_EQ(sink.take(), (Events{Event::accepted_market(3, Side::Sell, 10),
+                                   Event::fill(3, 1, Side::Sell, 150, 3, OrderType::Market),
+                                   Event::fill(3, 2, Side::Sell, kMinPrice, 4, OrderType::Market),
+                                   Event::cancelled_market(3, Side::Sell, 3)}));
     EXPECT_EQ(book.best_bid(), std::nullopt);
     EXPECT_EQ(book.live_orders(), 0U);
 }
@@ -304,9 +304,38 @@ TEST_F(OrderBookTest, MarketOrderFullyFilledHasNoCancel) {
 
     EXPECT_EQ(book.add_market(3, Side::Buy, 5), Status::Ok);
 
-    EXPECT_EQ(sink.take(), (Events{Event::accepted(3, Side::Buy, 0, 5),
-                                   Event::fill(3, 1, Side::Buy, kMaxPrice, 5)}));
+    EXPECT_EQ(sink.take(), (Events{Event::accepted_market(3, Side::Buy, 5),
+                                   Event::fill(3, 1, Side::Buy, kMaxPrice, 5, OrderType::Market)}));
     EXPECT_EQ(queue_ids(book, Side::Sell, kMaxPrice), (Ids{2}));
+}
+
+// Regression: market order events used to report price 0, which is
+// indistinguishable from a limit order at price 0 in a book whose range
+// includes 0. order_type now tells them apart.
+TEST(OrderBookMarketTypeTest, MarketEventsAreDistinguishableFromLimitAtPriceZero) {
+    RecordingSink sink;
+    TestBook book(BookConfig{0, 10, 8}, sink);
+
+    ASSERT_EQ(book.add_limit(1, Side::Buy, 0, 5), Status::Ok);
+    ASSERT_EQ(book.add_market(2, Side::Sell, 8), Status::Ok);
+    ASSERT_EQ(book.add_market(3, Side::Buy, 0), Status::ZeroQuantity);
+
+    const Events events = sink.take();
+    ASSERT_EQ(events.size(), 5U);
+    // Limit buy at 0.
+    EXPECT_EQ(events[0], Event::accepted(1, Side::Buy, 0, 5));
+    EXPECT_EQ(events[0].order_type, OrderType::Limit);
+    // Market sell: accepted, trades at the limit's price 0, remainder cancelled.
+    EXPECT_EQ(events[1], Event::accepted_market(2, Side::Sell, 8));
+    EXPECT_EQ(events[1].order_type, OrderType::Market);
+    EXPECT_EQ(events[2], Event::fill(2, 1, Side::Sell, 0, 5, OrderType::Market));
+    EXPECT_EQ(events[3], Event::cancelled_market(2, Side::Sell, 3));
+    EXPECT_EQ(events[3].order_type, OrderType::Market);
+    EXPECT_EQ(events[4], Event::rejected_market(3, Status::ZeroQuantity, Side::Buy, 0));
+    EXPECT_EQ(events[4].order_type, OrderType::Market);
+    // Same fields apart from order_type: the events differ only through it.
+    EXPECT_NE(events[1], Event::accepted(2, Side::Sell, 0, 8));
+    EXPECT_NE(events[3], Event::cancelled(2, Side::Sell, 0, 3));
 }
 
 // ---- Rejects: each returns a code, emits one Rejected event, and leaves the book unchanged ----
@@ -319,7 +348,7 @@ TEST_F(OrderBookTest, RejectsZeroQuantity) {
     EXPECT_EQ(book.reduce(1, 0), Status::ZeroQuantity);
 
     EXPECT_EQ(sink.take(), (Events{Event::rejected(2, Status::ZeroQuantity, Side::Buy, 150, 0),
-                                   Event::rejected(3, Status::ZeroQuantity, Side::Sell, 0, 0),
+                                   Event::rejected_market(3, Status::ZeroQuantity, Side::Sell, 0),
                                    Event::rejected(1, Status::ZeroQuantity, Side::Buy, 0, 0)}));
     EXPECT_EQ(live(1).qty, 10U);
     EXPECT_EQ(book.live_orders(), 1U);
@@ -358,8 +387,8 @@ TEST_F(OrderBookTest, RejectsOrderIdOutOfRange) {
 
     EXPECT_EQ(sink.take(),
               (Events{Event::rejected(kMaxOrders, Status::OrderIdOutOfRange, Side::Buy, 150, 10),
-                      Event::rejected(kMaxOrders + 1, Status::OrderIdOutOfRange, Side::Buy, 0,
-                                      10)}));
+                      Event::rejected_market(kMaxOrders + 1, Status::OrderIdOutOfRange,
+                                             Side::Buy, 10)}));
     EXPECT_EQ(book.live_orders(), 0U);
 }
 
@@ -371,7 +400,7 @@ TEST_F(OrderBookTest, RejectsDuplicateOrderId) {
 
     EXPECT_EQ(sink.take(),
               (Events{Event::rejected(1, Status::DuplicateOrderId, Side::Sell, 160, 5),
-                      Event::rejected(1, Status::DuplicateOrderId, Side::Sell, 0, 5)}));
+                      Event::rejected_market(1, Status::DuplicateOrderId, Side::Sell, 5)}));
     // The live order is untouched: the market sell must not have traded.
     EXPECT_EQ(live(1).qty, 10U);
     EXPECT_EQ(live(1).side, Side::Buy);

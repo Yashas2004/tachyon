@@ -26,6 +26,12 @@ using OrderId = std::uint64_t;
 
 enum class Side : std::uint8_t { Buy, Sell };
 
+// Limit orders carry a price; market orders do not. Events say which kind of
+// order they describe explicitly (see Event::order_type) rather than through
+// a reserved price value: every price in a book's range, 0 included, is a
+// legal limit price, so no value can double as "no price".
+enum class OrderType : std::uint8_t { Limit, Market };
+
 [[nodiscard]] constexpr Side opposite(Side side) noexcept {
     if (side == Side::Buy) {
         return Side::Sell;
