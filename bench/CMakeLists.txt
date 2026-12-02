@@ -63,3 +63,13 @@ target_link_libraries(tachyon_pipeline_bench PRIVATE
     tachyon::flowgen
     benchmark::benchmark)
 tachyon_set_warnings(tachyon_pipeline_bench)
+
+# Cost of each way of reading the time, and cross-core ordering of rdtsc
+# (see docs/profiling.md, "Timestamp source").
+add_executable(tachyon_clock_bench
+    clock_bench.cpp)
+target_link_libraries(tachyon_clock_bench PRIVATE
+    tachyon::tachyon
+    tachyon::bench_support
+    benchmark::benchmark)
+tachyon_set_warnings(tachyon_clock_bench)
