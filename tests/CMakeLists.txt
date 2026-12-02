@@ -25,7 +25,6 @@ add_executable(tachyon_tests
     order_pool_test.cpp
     pipeline_messages_test.cpp
     pipeline_test.cpp
-    spsc_ring_stress_test.cpp
     spsc_ring_test.cpp)
 target_link_libraries(tachyon_tests PRIVATE
     tachyon::tachyon
@@ -33,33 +32,48 @@ target_link_libraries(tachyon_tests PRIVATE
     GTest::gtest_main)
 tachyon_set_warnings(tachyon_tests)
 
-# Items per SPSC ring stress case. 100M in optimized builds. Sanitizers slow
-# the two threads' handoffs by roughly 5x (ASan) to 30x (TSan), so they get
-# fewer items, chosen so the whole suite stays under ~10 s per preset. The
-# TACHYON_SPSC_ITEMS environment variable overrides this at run time.
-if(TACHYON_SANITIZER STREQUAL "tsan")
-    set(spsc_stress_items 2000000)
-elseif(TACHYON_SANITIZER STREQUAL "asan-ubsan")
-    set(spsc_stress_items 12000000)
-else()
-    set(spsc_stress_items 100000000)
-endif()
-# Commands per pipeline equivalence case, scaled the same way. The
-# TACHYON_PIPELINE_COMMANDS environment variable overrides this.
-if(TACHYON_SANITIZER STREQUAL "tsan")
-    set(pipeline_test_commands 50000)
-elseif(TACHYON_SANITIZER STREQUAL "asan-ubsan")
-    set(pipeline_test_commands 100000)
-else()
-    set(pipeline_test_commands 1000000)
-endif()
-target_compile_definitions(tachyon_tests PRIVATE
-    TACHYON_SPSC_STRESS_ITEMS=${spsc_stress_items}
-    TACHYON_PIPELINE_TEST_COMMANDS=${pipeline_test_commands})
-
 # Registers each TEST() as its own ctest entry, so failures are reported per
 # test and `ctest -R` can select individual cases.
 gtest_discover_tests(tachyon_tests)
+
+# Long concurrency tests: two or three threads moving millions of items,
+# checked item by item. They take most of each preset's test time, so they
+# live in their own executable with the ctest label "stress":
+#
+#   ctest --preset <preset> -LE stress   quick local loop, skips them
+#   ctest --preset <preset>              everything: CI and the commit gate
+#
+# A label on the executable rather than a per-test filter list means a new
+# stress test only has to be added here to be labelled.
+add_executable(tachyon_stress_tests
+    pipeline_stress_test.cpp
+    spsc_ring_stress_test.cpp)
+target_link_libraries(tachyon_stress_tests PRIVATE
+    tachyon::tachyon
+    GTest::gtest_main)
+tachyon_set_warnings(tachyon_stress_tests)
+
+# Work per stress case. Sanitizers slow the threads' handoffs by roughly 5x
+# (ASan) to 30x (TSan), so they get less work, chosen so each sanitizer
+# preset's whole suite stays within ~30 s (measured: ~25 s on WSL2, of which
+# these tests are about half). Environment variables override at run time:
+# TACHYON_SPSC_ITEMS and TACHYON_PIPELINE_COMMANDS.
+if(TACHYON_SANITIZER STREQUAL "tsan")
+    set(spsc_stress_items 2000000)
+    set(pipeline_test_commands 50000)
+elseif(TACHYON_SANITIZER STREQUAL "asan-ubsan")
+    set(spsc_stress_items 12000000)
+    set(pipeline_test_commands 100000)
+else()
+    set(spsc_stress_items 100000000)
+    set(pipeline_test_commands 1000000)
+endif()
+target_compile_definitions(tachyon_stress_tests PRIVATE
+    TACHYON_SPSC_STRESS_ITEMS=${spsc_stress_items}
+    TACHYON_PIPELINE_TEST_COMMANDS=${pipeline_test_commands})
+
+gtest_discover_tests(tachyon_stress_tests
+    PROPERTIES LABELS stress)
 
 # Separate executable: it replaces the global operator new/delete with
 # counting versions, which must not apply to the main test binary.
