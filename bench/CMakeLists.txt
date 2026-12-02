@@ -51,3 +51,13 @@ target_link_libraries(tachyon_spsc_bench PRIVATE
     tachyon::tachyon
     benchmark::benchmark)
 tachyon_set_warnings(tachyon_spsc_bench)
+
+# Pipeline throughput and end-to-end latency over flowgen order flow (see
+# docs/pipeline.md). Pins its own three threads, so run it without taskset.
+add_executable(tachyon_pipeline_bench
+    pipeline_bench.cpp)
+target_link_libraries(tachyon_pipeline_bench PRIVATE
+    tachyon::tachyon
+    tachyon::flowgen
+    benchmark::benchmark)
+tachyon_set_warnings(tachyon_pipeline_bench)
