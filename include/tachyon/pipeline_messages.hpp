@@ -12,6 +12,7 @@
 #include "tachyon/order_book.hpp"
 #include "tachyon/types.hpp"
 
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,14 @@ enum class CommandType : std::uint8_t {
     // is fully processed and published first; a separate stop flag could
     // overtake messages still in flight.
     Shutdown,
+    // Not a book operation: the book stage forwards it to the publisher
+    // unchanged, as an Outbound with kPassthrough, in its place in the
+    // stream. It carries three opaque values for whatever drives the
+    // pipeline (the network layer uses it for session open and close and
+    // for its own rejects), so control messages reach the publisher in
+    // order with the events around them, without the engine knowing what
+    // they mean.
+    Passthrough,
 };
 
 // One request to the book.
@@ -40,10 +49,11 @@ enum class CommandType : std::uint8_t {
 // commands popped is the gateway's count of commands pushed.
 //
 // Fields by type (unused fields are zero):
-//   AddLimit   id, side, price, qty
-//   AddMarket  id, side, qty
-//   Cancel     id
-//   Reduce     id, qty = amount to reduce by
+//   AddLimit     id, side, price, qty
+//   AddMarket    id, side, qty
+//   Cancel       id
+//   Reduce       id, qty = amount to reduce by
+//   Passthrough  id = a, price = b (bit-cast), qty = c: opaque payload
 struct Command {
     CommandType type = CommandType::AddLimit;
     Side side = Side::Buy;
@@ -87,6 +97,15 @@ struct Command {
         c.id = id;
         c.qty = reduce_by;
         return c;
+    }
+    [[nodiscard]] static constexpr Command passthrough(std::uint64_t a, std::uint64_t b,
+                                                       std::uint32_t c) noexcept {
+        Command cmd;
+        cmd.type = CommandType::Passthrough;
+        cmd.id = a;
+        cmd.price = std::bit_cast<Price>(b);
+        cmd.qty = c;
+        return cmd;
     }
     [[nodiscard]] static constexpr Command shutdown() noexcept {
         Command c;
@@ -134,15 +153,30 @@ struct Outbound {
     // Set on the single final message, after the book stage saw Shutdown.
     // Its event field is meaningless.
     static constexpr std::uint8_t kEndOfStream = 1U << 1;
+    // A forwarded Passthrough command, not a book event (it also has
+    // kLastOfCommand: it is its command's only message). Its payload is in
+    // passthrough_a/b/c(); the rest of `event` is zero.
+    static constexpr std::uint8_t kPassthrough = 1U << 2;
 
     Event event;
     std::uint64_t ingress_ns = 0;  // copied from the command
     Seq seq = 0;                   // index of the command, wrapping (see Seq)
     std::uint8_t flags = 0;
-    std::uint8_t reserved[3] = {};  // explicit padding, always zero
+    // The type of the command that produced this message. The event alone
+    // does not always say: a rejected AddLimit at price 0 and a rejected
+    // Reduce can carry identical Rejected events.
+    CommandType command_type = CommandType::AddLimit;
+    std::uint8_t reserved[2] = {};  // explicit padding, always zero
 
     [[nodiscard]] bool last_of_command() const noexcept { return (flags & kLastOfCommand) != 0; }
     [[nodiscard]] bool end_of_stream() const noexcept { return (flags & kEndOfStream) != 0; }
+    [[nodiscard]] bool passthrough() const noexcept { return (flags & kPassthrough) != 0; }
+
+    // The payload of a forwarded Command::passthrough(a, b, c), stored in
+    // event fields the book never sets on this message.
+    [[nodiscard]] std::uint64_t passthrough_a() const noexcept { return event.order_id; }
+    [[nodiscard]] std::uint64_t passthrough_b() const noexcept { return event.maker_id; }
+    [[nodiscard]] std::uint32_t passthrough_c() const noexcept { return event.qty; }
 };
 
 static_assert(std::is_trivially_copyable_v<Outbound>);
@@ -150,7 +184,8 @@ static_assert(sizeof(Outbound) == 48);
 
 // Applies a command to a book. One switch on a one-byte tag: no virtual
 // call, and the book's methods inline into each case.
-// Shutdown is not a book operation; the caller handles it before calling.
+// Shutdown and Passthrough are not book operations; the caller handles them
+// before calling.
 template <EventSink Sink>
 Status apply(OrderBook<Sink>& book, const Command& command) noexcept {
     switch (command.type) {
@@ -163,9 +198,10 @@ Status apply(OrderBook<Sink>& book, const Command& command) noexcept {
         case CommandType::Reduce:
             return book.reduce(command.id, command.qty);
         case CommandType::Shutdown:
+        case CommandType::Passthrough:
             break;
     }
-    assert(false && "apply() called with a Shutdown command");
+    assert(false && "apply() called with a Shutdown or Passthrough command");
     return Status::Ok;
 }
 

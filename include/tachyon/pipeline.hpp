@@ -110,7 +110,9 @@ struct PipelineConfig {
 // writes visible to the caller.
 struct PipelineStats {
     std::uint64_t commands = 0;              // applied by the book (Shutdown excluded)
-    std::uint64_t events = 0;                // pushed by the book (end marker excluded)
+    std::uint64_t passthroughs = 0;          // forwarded without touching the book
+    std::uint64_t events = 0;                // book events pushed (forwarded and end
+                                             // marker messages excluded)
     std::uint64_t cmd_ring_full_spins = 0;   // gateway spins on a full command ring
     std::uint64_t event_ring_full_spins = 0; // book spins on a full event ring
     std::uint64_t messages_delivered = 0;    // handed to the handler, end marker included
@@ -135,9 +137,10 @@ public:
 
     explicit RingSink(Ring& ring) noexcept : ring_(ring) {}
 
-    void begin_command(Seq seq, std::uint64_t ingress_ns) noexcept {
+    void begin_command(Seq seq, std::uint64_t ingress_ns, CommandType type) noexcept {
         seq_ = seq;
         ingress_ns_ = ingress_ns;
+        type_ = type;
     }
 
     void on_event(const Event& event) noexcept {
@@ -148,7 +151,22 @@ public:
         pending_.ingress_ns = ingress_ns_;
         pending_.seq = seq_;
         pending_.flags = 0;
+        pending_.command_type = type_;
         has_pending_ = true;
+    }
+
+    // Forwards a Passthrough command as its own single message, in order.
+    void passthrough(Seq seq, const Command& command) noexcept {
+        assert(!has_pending_);
+        Outbound message;
+        message.event.order_id = command.id;
+        message.event.maker_id = std::bit_cast<std::uint64_t>(command.price);
+        message.event.qty = command.qty;
+        message.ingress_ns = command.ingress_ns;
+        message.seq = seq;
+        message.flags = Outbound::kPassthrough | Outbound::kLastOfCommand;
+        message.command_type = CommandType::Passthrough;
+        push_raw(message);  // not a book event, so not counted as one
     }
 
     // Every command produces at least one event (Accepted, Rejected,
@@ -165,12 +183,10 @@ public:
         Outbound end;
         end.seq = seq;
         end.flags = Outbound::kEndOfStream;
+        end.command_type = CommandType::Shutdown;
         // Not counted as an event, but pushed the same way: it must not
         // overtake anything still queued, and it must not be dropped.
-        while (!ring_.try_push(end)) {
-            ++full_spins_;
-            cpu_relax();
-        }
+        push_raw(end);
     }
 
     [[nodiscard]] std::uint64_t events() const noexcept { return events_; }
@@ -178,6 +194,11 @@ public:
 
 private:
     void push(const Outbound& message) noexcept {
+        push_raw(message);
+        ++events_;
+    }
+
+    void push_raw(const Outbound& message) noexcept {
         // Full ring: wait for the publisher, never drop (see the header
         // comment). cpu_relax() keeps the spin from flooding the core with
         // loads of the ring's head line, which the publisher is writing.
@@ -185,7 +206,6 @@ private:
             ++full_spins_;
             cpu_relax();
         }
-        ++events_;
     }
 
     Ring& ring_;
@@ -193,6 +213,7 @@ private:
     bool has_pending_ = false;
     Seq seq_ = 0;
     std::uint64_t ingress_ns_ = 0;
+    CommandType type_ = CommandType::AddLimit;
     std::uint64_t events_ = 0;
     std::uint64_t full_spins_ = 0;
 };
@@ -355,6 +376,7 @@ private:
         std::array<Command, kBatch> batch;
         Seq seq = config_.first_seq;
         std::uint64_t applied = 0;
+        std::uint64_t passed = 0;
         while (true) {
             std::size_t n = 0;
             if constexpr (BatchPop) {
@@ -377,11 +399,18 @@ private:
                     // last command in this batch.
                     sink.end_of_stream(seq);
                     stats_.commands = applied;
+                    stats_.passthroughs = passed;
                     stats_.events = sink.events();
                     stats_.event_ring_full_spins = sink.full_spins();
                     return;
                 }
-                sink.begin_command(seq, command.ingress_ns);
+                if (command.type == CommandType::Passthrough) {
+                    sink.passthrough(seq, command);
+                    ++seq;
+                    ++passed;
+                    continue;
+                }
+                sink.begin_command(seq, command.ingress_ns, command.type);
                 (void)apply(book, command);
                 sink.end_command();
                 ++seq;  // wraps by design (see Seq)

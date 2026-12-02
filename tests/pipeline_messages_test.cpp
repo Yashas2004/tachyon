@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cstdint>
 #include <limits>
 
@@ -82,6 +83,19 @@ TEST(SeqDistance, IsCorrectAcrossTheWrap) {
     }
     EXPECT_LT(seq, start) << "the counter did wrap";
     EXPECT_EQ(seq_distance(start, seq), 1000U);
+}
+
+TEST(CommandTest, PassthroughCarriesItsPayloadUnchanged) {
+    // b goes through Command::price (a signed field) by bit_cast, so every
+    // bit pattern must survive, including ones that are negative as i64.
+    constexpr std::uint64_t kA = 0xFFFF'0000'1234'5678ULL;
+    constexpr std::uint64_t kB = 0x8000'0000'0000'0001ULL;
+    constexpr std::uint32_t kC = 0xDEAD'BEEFU;
+    constexpr Command command = Command::passthrough(kA, kB, kC);
+    static_assert(command.type == CommandType::Passthrough);
+    EXPECT_EQ(command.id, kA);
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(command.price), kB);
+    EXPECT_EQ(command.qty, kC);
 }
 
 }  // namespace

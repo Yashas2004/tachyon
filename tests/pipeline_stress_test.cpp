@@ -180,6 +180,9 @@ std::string check(const RunResult& run, const RunOptions& options) {
             if (!(message.event == e.events[m])) {
                 return "event differs" + where;
             }
+            if (message.command_type != e.commands[c].type || message.passthrough()) {
+                return "wrong command type" + where;
+            }
             // Wrap-safe: compare distances from the first seq, never raw
             // seqs, which wrap during the run when first_seq is near max.
             if (seq_distance(options.first_seq, message.seq) != static_cast<Seq>(c)) {
