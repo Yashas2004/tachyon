@@ -78,3 +78,12 @@ jobs:
           ./build/release/bench/tachyon_spsc_bench --benchmark_min_time=0.01s
           ./build/release/bench/tachyon_pipeline_bench --benchmark_min_time=0.01s
           ./build/release/tools/flowgen/tachyon_flowgen --count 100000
+
+      # The server and the load client together over loopback, in every
+      # preset: under the sanitizers this is also a real-socket run of the
+      # gateway and publisher threads with ASan/UBSan or TSan watching.
+      - name: Server smoke run
+        run: |
+          count=200000
+          if [ "${{ matrix.preset }}" != release ]; then count=20000; fi
+          tools/server_smoke.sh build/${{ matrix.preset }} "$count"
