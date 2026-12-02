@@ -68,6 +68,9 @@ add_subdirectory(tools/flowgen)
 # the engine above stays network-agnostic.
 add_subdirectory(net)
 
+# Load generator for the server (Phase 5 measurements and the CI smoke run).
+add_subdirectory(tools/loadclient)
+
 if(TACHYON_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
