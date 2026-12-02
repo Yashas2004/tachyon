@@ -19,6 +19,7 @@ include(GoogleTest)
 add_executable(tachyon_tests
     cpu_test.cpp
     flowgen_test.cpp
+    net_framing_fuzz_test.cpp
     net_protocol_test.cpp
     order_book_fuzz_test.cpp
     order_book_test.cpp
