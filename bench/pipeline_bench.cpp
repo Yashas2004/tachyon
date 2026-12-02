@@ -35,6 +35,7 @@
 // manual: from go() to join(), so construction, thread start and pinning
 // are excluded.
 
+#include "bench_support/latency_histogram.hpp"
 #include "flowgen/flowgen.hpp"
 #include "tachyon/cpu.hpp"
 #include "tachyon/order_book.hpp"
@@ -144,16 +145,13 @@ struct PacedSource {
 
 // ---- Publisher ----
 
-// Histogram of ingress -> last event latencies, 1 ns buckets up to 1 ms plus
-// an overflow bucket, allocated before timing. The first `skip` commands are
-// ignored (warmup: cold caches, the book filling up); "first" is measured
-// with seq_distance, never by comparing raw seqs, which wrap.
-constexpr std::size_t kHistogramNs = 1'000'000;
-
+// Ingress -> last event latencies, in a log-linear histogram allocated
+// before timing (bench_support/latency_histogram.hpp: <= 0.78% error, no
+// range cap). The first `skip` commands are ignored (warmup: cold caches,
+// the book filling up); "first" is measured with seq_distance, never by
+// comparing raw seqs, which wrap.
 struct LatencyHandler {
-    std::vector<std::uint64_t> histogram = std::vector<std::uint64_t>(kHistogramNs + 1, 0);
-    std::uint64_t recorded = 0;
-    std::uint64_t max_ns = 0;
+    tachyon::bench::LatencyHistogram histogram;
     std::uint64_t messages = 0;
     tachyon::Seq first_seq = 0;  // PipelineConfig::first_seq
     std::uint32_t skip = 0;
@@ -176,28 +174,7 @@ struct LatencyHandler {
         if (tachyon::seq_distance(first_seq, message.seq) < skip) {
             return;
         }
-        const std::uint64_t latency = now_ns() - message.ingress_ns;
-        std::size_t bucket = kHistogramNs;
-        if (latency < kHistogramNs) {
-            bucket = static_cast<std::size_t>(latency);
-        }
-        ++histogram[bucket];
-        ++recorded;
-        if (latency > max_ns) {
-            max_ns = latency;
-        }
-    }
-
-    [[nodiscard]] double percentile(double p) const {
-        const auto rank = static_cast<std::uint64_t>(p * static_cast<double>(recorded));
-        std::uint64_t seen = 0;
-        for (std::size_t ns = 0; ns < histogram.size(); ++ns) {
-            seen += histogram[ns];
-            if (seen > rank) {
-                return static_cast<double>(ns);
-            }
-        }
-        return static_cast<double>(histogram.size());
+        histogram.record(now_ns() - message.ingress_ns);
     }
 };
 
@@ -251,7 +228,7 @@ void run(benchmark::State& state, const RunSpec& spec) {
     tachyon::PipelineStats stats;
     for (auto _ : state) {
         // Iterations accumulate into one histogram rather than allocating
-        // 8 MB per iteration; they replay the same stream, so the
+        // one per iteration; they replay the same stream, so the
         // distribution is the same.
         if (spec.rate == 0) {
             UnpacedSource source{commands};
@@ -270,12 +247,14 @@ void run(benchmark::State& state, const RunSpec& spec) {
         static_cast<double>(stats.events) / static_cast<double>(stats.commands);
     state.counters["cmd_full_spins"] = static_cast<double>(stats.cmd_ring_full_spins);
     state.counters["evt_full_spins"] = static_cast<double>(stats.event_ring_full_spins);
-    if (handler->recorded > 0) {
-        state.counters["p50_ns"] = handler->percentile(0.50);
-        state.counters["p99_ns"] = handler->percentile(0.99);
-        state.counters["p999_ns"] = handler->percentile(0.999);
-        state.counters["max_ns"] = static_cast<double>(handler->max_ns);
-        state.counters["timed"] = static_cast<double>(handler->recorded);
+    const tachyon::bench::LatencyHistogram& h = handler->histogram;
+    if (h.count() > 0) {
+        state.counters["p50_ns"] = static_cast<double>(h.p50());
+        state.counters["p99_ns"] = static_cast<double>(h.p99());
+        state.counters["p999_ns"] = static_cast<double>(h.p999());
+        state.counters["p9999_ns"] = static_cast<double>(h.p9999());
+        state.counters["max_ns"] = static_cast<double>(h.max());
+        state.counters["timed"] = static_cast<double>(h.count());
     }
 }
 

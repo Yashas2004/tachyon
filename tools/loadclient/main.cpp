@@ -24,18 +24,22 @@
 // measured; the queueing that remains is TCP's and the server's.
 //
 // Order-to-ack: from a new order's send time to its Accepted or Rejected,
-// in a histogram with 1 ns buckets up to 1 ms and 10 us buckets up to 10 s
-// (and the exact max). The send time sits in a table indexed by client
+// in a log-linear histogram (bench_support/latency_histogram.hpp: <= 0.78%
+// error, exact max). The send time sits in a table indexed by client
 // order id (flowgen's ids are sequential), so recording an ack is one load.
 //
 // At the end the client keeps reading until the stream has been quiet for
 // 50 ms, so maker fills caused by other connections' last orders are
 // counted before it logs out.
 //
+// --csv prints one line per run: connections, rate, commands, commands/s,
+// p50, p99, p99.9, max (us), ms blocked by EAGAIN, EAGAIN count, p99.99 (us).
+//
 // Client-side backpressure: the time during which some connection had
 // bytes the kernel would not take (EAGAIN), i.e. the TCP window pushing
 // back. The server's own pause time is printed by tachyon_server.
 
+#include "bench_support/latency_histogram.hpp"
 #include "flowgen/flowgen.hpp"
 #include "tachyon/cpu.hpp"
 #include "tachyon/net/codec.hpp"
@@ -80,67 +84,6 @@ struct Options {
     std::uint64_t seed = 1;
     int cpu = -1;
     bool csv = false;
-};
-
-// Latency histogram: 1 ns buckets below 1 ms, then 10 us buckets up to
-// 10 s; beyond that only the count and the max are kept.
-class Histogram {
-public:
-    static constexpr std::uint64_t kFineLimitNs = 1'000'000;
-    static constexpr std::uint64_t kCoarseNs = 10'000;
-    static constexpr std::uint64_t kCoarseLimitNs = 10'000'000'000;
-
-    Histogram()
-        : fine_(kFineLimitNs, 0), coarse_((kCoarseLimitNs - kFineLimitNs) / kCoarseNs, 0) {}
-
-    void record(std::uint64_t ns) {
-        ++total_;
-        max_ = std::max(max_, ns);
-        if (ns < kFineLimitNs) {
-            ++fine_[ns];
-        } else if (ns < kCoarseLimitNs) {
-            ++coarse_[(ns - kFineLimitNs) / kCoarseNs];
-            ++overflow_;
-        } else {
-            ++overflow_;
-        }
-    }
-
-    // The smallest bucket value at or below which a fraction `p` of the
-    // samples fall (to 10 us above 1 ms; the max beyond 10 s).
-    [[nodiscard]] std::uint64_t percentile(double p) const {
-        if (total_ == 0) {
-            return 0;
-        }
-        auto target = static_cast<std::uint64_t>(p * static_cast<double>(total_));
-        target = std::clamp<std::uint64_t>(target, 1, total_);
-        std::uint64_t seen = 0;
-        for (std::uint64_t ns = 0; ns < kFineLimitNs; ++ns) {
-            seen += fine_[ns];
-            if (seen >= target) {
-                return ns;
-            }
-        }
-        for (std::size_t i = 0; i < coarse_.size(); ++i) {
-            seen += coarse_[i];
-            if (seen >= target) {
-                // The bucket's upper edge, but never past the true max.
-                return std::min(kFineLimitNs + (i + 1) * kCoarseNs, max_);
-            }
-        }
-        return max_;
-    }
-
-    [[nodiscard]] std::uint64_t total() const { return total_; }
-    [[nodiscard]] std::uint64_t overflow() const { return overflow_; }
-    [[nodiscard]] std::uint64_t max() const { return max_; }
-
-private:
-    std::vector<std::uint64_t> fine_;
-    std::vector<std::uint64_t> coarse_;
-    std::uint64_t overflow_ = 0;  // samples of 1 ms or more
-    std::uint64_t total_ = 0;
-    std::uint64_t max_ = 0;
 };
 
 struct Connection {
@@ -352,11 +295,11 @@ public:
         const double throughput = static_cast<double>(commands_.size()) / seconds;
         const auto us = [](std::uint64_t ns) { return static_cast<double>(ns) / 1000.0; };
         if (csv) {
-            std::printf("%zu,%" PRIu64 ",%zu,%.0f,%.2f,%.2f,%.2f,%.2f,%.3f,%" PRIu64 "\n",
+            std::printf("%zu,%" PRIu64 ",%zu,%.0f,%.2f,%.2f,%.2f,%.2f,%.3f,%" PRIu64 ",%.2f\n",
                         options_.connections, options_.rate, commands_.size(), throughput,
-                        us(latency_.percentile(0.50)), us(latency_.percentile(0.99)),
-                        us(latency_.percentile(0.999)), us(latency_.max()),
-                        static_cast<double>(counters_.blocked_ns) / 1e6, counters_.eagain);
+                        us(latency_.p50()), us(latency_.p99()), us(latency_.p999()),
+                        us(latency_.max()), static_cast<double>(counters_.blocked_ns) / 1e6,
+                        counters_.eagain, us(latency_.p9999()));
             return;
         }
         std::printf("connections %zu, rate %s, %zu commands (%" PRIu64
@@ -375,11 +318,11 @@ public:
                     counters_.taker_fills, counters_.maker_fills, counters_.cancelled,
                     counters_.reduced, counters_.rejected_other);
         std::printf("order-to-ack, %" PRIu64 " samples after %zu warmup commands:\n",
-                    latency_.total(), options_.warmup);
-        std::printf("          p50 %.2f us  p99 %.2f us  p99.9 %.2f us  max %.2f us"
-                    "  (1 ms or more: %" PRIu64 ")\n",
-                    us(latency_.percentile(0.50)), us(latency_.percentile(0.99)),
-                    us(latency_.percentile(0.999)), us(latency_.max()), latency_.overflow());
+                    latency_.count(), options_.warmup);
+        std::printf("          p50 %.2f us  p99 %.2f us  p99.9 %.2f us  p99.99 %.2f us"
+                    "  max %.2f us  (1 ms or more: %" PRIu64 ")\n",
+                    us(latency_.p50()), us(latency_.p99()), us(latency_.p999()),
+                    us(latency_.p9999()), us(latency_.max()), slow_samples_);
         std::printf("backpressure (client side): %.3f ms with unsent bytes, %" PRIu64
                     " EAGAIN\n",
                     static_cast<double>(counters_.blocked_ns) / 1e6, counters_.eagain);
@@ -584,7 +527,11 @@ private:
             return;
         }
         if (first_measured_id_ != 0 && coid >= first_measured_id_) {
-            latency_.record(now > send_ns_[coid] ? now - send_ns_[coid] : 0);
+            const std::uint64_t latency = now > send_ns_[coid] ? now - send_ns_[coid] : 0;
+            latency_.record(latency);
+            if (latency >= 1'000'000) {
+                ++slow_samples_;
+            }
         }
         send_ns_[coid] = 0;
         ++acked_;
@@ -603,7 +550,8 @@ private:
     std::uint64_t end_ns_ = 0;
     bool sent_all_ = false;
     Counters counters_;
-    Histogram latency_;
+    bench::LatencyHistogram latency_;
+    std::uint64_t slow_samples_ = 0;  // 1 ms or more
 };
 
 int usage(const char* program) {

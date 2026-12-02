@@ -3,12 +3,14 @@
 // optimisation switched off each, and a std::mutex + std::queue baseline.
 // Results and discussion: docs/spsc-ring.md.
 
+#include "bench_support/latency_histogram.hpp"
 #include "tachyon/cpu.hpp"
 #include "tachyon/events.hpp"
 #include "tachyon/spsc_ring.hpp"
 
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -161,11 +163,10 @@ void BM_Throughput(benchmark::State& state) {
 // cores twice, so this measures the handoff latency the throughput test
 // amortises away.
 //
-// Each round trip goes into a histogram with 1 ns buckets up to 100 us
-// (plus an overflow bucket), allocated before timing, so recording costs one
-// increment and p50/p99 are exact at 1 ns resolution. The reported times
-// include two steady_clock::now() calls; clock_ns reports the cost of one.
-constexpr std::size_t kHistogramNs = 100'000;
+// Each round trip goes into a log-linear histogram allocated before timing
+// (bench_support/latency_histogram.hpp: exact below 256 ns, <= 0.78% error
+// above, no range cap). The reported times include two steady_clock::now()
+// calls; clock_ns reports the cost of one.
 constexpr int kWarmupRoundTrips = 100'000;
 
 enum class Pairing : std::int64_t { DistinctCores = 0, SmtSiblings = 1 };
@@ -189,18 +190,6 @@ double clock_overhead_ns() {
     const auto elapsed = std::chrono::steady_clock::now() - start;
     return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()) /
            kCalls;
-}
-
-double percentile(const std::vector<std::uint64_t>& histogram, std::uint64_t count, double p) {
-    const auto rank = static_cast<std::uint64_t>(p * static_cast<double>(count));
-    std::uint64_t seen = 0;
-    for (std::size_t ns = 0; ns < histogram.size(); ++ns) {
-        seen += histogram[ns];
-        if (seen > rank) {
-            return static_cast<double>(ns);
-        }
-    }
-    return static_cast<double>(histogram.size());
 }
 
 template <typename Queue>
@@ -247,18 +236,14 @@ void BM_PingPong(benchmark::State& state) {
         round_trip(static_cast<std::uint64_t>(i));
     }
 
-    std::vector<std::uint64_t> histogram(kHistogramNs + 1, 0);
+    tachyon::bench::LatencyHistogram histogram;
     std::uint64_t count = 0;
     for (auto _ : state) {
         const auto start = std::chrono::steady_clock::now();
         round_trip(count);
         const auto end = std::chrono::steady_clock::now();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
-        std::size_t bucket = kHistogramNs;  // overflow
-        if (ns >= 0 && static_cast<std::size_t>(ns) < kHistogramNs) {
-            bucket = static_cast<std::size_t>(ns);
-        }
-        ++histogram[bucket];
+        histogram.record(static_cast<std::uint64_t>(std::max<std::int64_t>(ns, 0)));
         ++count;
     }
 
@@ -270,9 +255,10 @@ void BM_PingPong(benchmark::State& state) {
     if (!echo_pinned.load()) {
         state.SkipWithError("could not pin the echo thread");
     }
-    state.counters["p50_ns"] = percentile(histogram, count, 0.50);
-    state.counters["p99_ns"] = percentile(histogram, count, 0.99);
-    state.counters["overflow"] = static_cast<double>(histogram[kHistogramNs]);
+    state.counters["p50_ns"] = static_cast<double>(histogram.p50());
+    state.counters["p99_ns"] = static_cast<double>(histogram.p99());
+    state.counters["p999_ns"] = static_cast<double>(histogram.p999());
+    state.counters["max_ns"] = static_cast<double>(histogram.max());
     state.counters["clock_ns"] = clock_overhead_ns();
     state.counters["cpu_a"] = cpus->first;
     state.counters["cpu_b"] = cpus->second;

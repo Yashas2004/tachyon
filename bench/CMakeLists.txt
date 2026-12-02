@@ -49,6 +49,7 @@ add_executable(tachyon_spsc_bench
     spsc_bench.cpp)
 target_link_libraries(tachyon_spsc_bench PRIVATE
     tachyon::tachyon
+    tachyon::bench_support
     benchmark::benchmark)
 tachyon_set_warnings(tachyon_spsc_bench)
 
@@ -58,6 +59,7 @@ add_executable(tachyon_pipeline_bench
     pipeline_bench.cpp)
 target_link_libraries(tachyon_pipeline_bench PRIVATE
     tachyon::tachyon
+    tachyon::bench_support
     tachyon::flowgen
     benchmark::benchmark)
 tachyon_set_warnings(tachyon_pipeline_bench)

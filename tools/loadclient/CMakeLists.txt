@@ -4,6 +4,7 @@
 add_executable(tachyon_loadclient
     main.cpp)
 target_link_libraries(tachyon_loadclient PRIVATE
+    tachyon::bench_support
     tachyon::flowgen
     tachyon::net)
 tachyon_set_warnings(tachyon_loadclient)
