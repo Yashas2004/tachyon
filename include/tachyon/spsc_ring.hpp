@@ -279,6 +279,12 @@ public:
         return static_cast<std::size_t>(std::min<std::uint64_t>(tail - head, Capacity));
     }
 
+    // The two free-running indices, read-only, for an occupancy probe that
+    // must not depend on the ring's type (see BacklogProbe in pipeline.hpp).
+    // Occupancy is produced - consumed.
+    [[nodiscard]] const std::atomic<std::uint64_t>& produced() const noexcept { return tail_; }
+    [[nodiscard]] const std::atomic<std::uint64_t>& consumed() const noexcept { return head_; }
+
 private:
     static constexpr std::size_t kMask = Capacity - 1;
     // Start of each region: its own cache line, unless padding is switched

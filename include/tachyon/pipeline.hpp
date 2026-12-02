@@ -66,9 +66,66 @@ concept CommandSource = requires(S& source, Command& out) {
 
 // Where events go. Receives every Outbound in order, including the final
 // one with kEndOfStream set, after which nothing more arrives.
+//
+// Two optional hooks, used if the handler has them:
+//   on_batch_end()  after each batch popped from the event ring (up to
+//                   kBatch messages), including the batch holding the end
+//                   marker. A handler that writes to sockets flushes here:
+//                   one send per batch instead of one per message.
+//   on_idle()       each time the publisher finds the event ring empty.
+//                   For work that must make progress without new messages,
+//                   such as retrying a send that hit EAGAIN.
 template <typename H>
 concept MessageHandler = requires(H& handler, const Outbound& message) {
     { handler.on_message(message) } noexcept;
+};
+
+template <typename H>
+concept HasBatchEnd = requires(H& handler) {
+    { handler.on_batch_end() } noexcept;
+};
+
+template <typename H>
+concept HasIdle = requires(H& handler) {
+    { handler.on_idle() } noexcept;
+};
+
+// How full the command ring is, for a source that applies backpressure
+// (the network gateway stops reading sockets above a high-water mark).
+//
+// A plain view of the ring's two indices rather than a pointer to the ring,
+// so it has one type whatever the ring's capacity, and a source can hold it
+// without being a template on the pipeline's parameters; depth() inlines to
+// two loads. Both are relaxed: the result is only a count, and nothing is
+// read through it. Called from the gateway thread (the ring's producer), the
+// produced index is its own and exact; the consumed index may be a little
+// stale, which can only overstate the depth.
+class BacklogProbe {
+public:
+    BacklogProbe(const std::atomic<std::uint64_t>& produced,
+                 const std::atomic<std::uint64_t>& consumed, std::size_t capacity) noexcept
+        : produced_(&produced), consumed_(&consumed), capacity_(capacity) {}
+
+    [[nodiscard]] std::size_t depth() const noexcept {
+        // consumed first: produced only grows, so the difference cannot go
+        // negative.
+        const std::uint64_t consumed = consumed_->load(std::memory_order_relaxed);
+        const std::uint64_t produced = produced_->load(std::memory_order_relaxed);
+        return static_cast<std::size_t>(produced - consumed);
+    }
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+
+private:
+    const std::atomic<std::uint64_t>* produced_;
+    const std::atomic<std::uint64_t>* consumed_;
+    std::size_t capacity_;
+};
+
+// A source that wants the probe has attach(const BacklogProbe&); the
+// pipeline calls it once, in its constructor.
+template <typename S>
+concept AcceptsBacklogProbe = requires(S& source, const BacklogProbe& probe) {
+    { source.attach(probe) } noexcept;
 };
 
 // steady_clock in nanoseconds. On Linux x86 this is a vDSO call that reads
@@ -255,7 +312,12 @@ public:
           commands_(std::make_unique<CommandRing>()),
           events_(std::make_unique<EventRing>()),
           sink_(*events_),
-          book_(std::make_unique<Book>(config.book, sink_)) {}
+          book_(std::make_unique<Book>(config.book, sink_)) {
+        if constexpr (AcceptsBacklogProbe<Source>) {
+            source_.attach(
+                BacklogProbe(commands_->produced(), commands_->consumed(), CommandCapacity));
+        }
+    }
 
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
@@ -427,16 +489,27 @@ private:
         while (true) {
             const std::size_t n = events.try_pop_batch(batch);
             if (n == 0) {
+                if constexpr (HasIdle<Handler>) {
+                    handler.on_idle();
+                }
                 cpu_relax();
                 continue;
             }
+            bool ended = false;
             for (std::size_t i = 0; i < n; ++i) {
                 handler.on_message(batch[i]);
                 ++delivered;
                 if (batch[i].end_of_stream()) {
-                    stats_.messages_delivered = delivered;
-                    return;
+                    ended = true;  // nothing follows it in the batch
+                    break;
                 }
+            }
+            if constexpr (HasBatchEnd<Handler>) {
+                handler.on_batch_end();
+            }
+            if (ended) {
+                stats_.messages_delivered = delivered;
+                return;
             }
         }
     }

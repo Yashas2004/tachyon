@@ -5,10 +5,13 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace tachyon::test {
@@ -130,6 +133,92 @@ TEST(PipelineTest, PassthroughArrivesInOrderWithoutTouchingTheBook) {
     EXPECT_EQ(handler.messages[3].event, Event::cancelled(7, Side::Sell, 150, 10));
     EXPECT_EQ(handler.messages[3].command_type, CommandType::Cancel);
     EXPECT_TRUE(handler.messages[5].end_of_stream());
+}
+
+// Samples the command ring's depth through the probe before every
+// command it hands out.
+struct ProbingSource {
+    std::span<const Command> commands;
+    std::size_t next_index = 0;
+    std::optional<BacklogProbe> probe = std::nullopt;
+    std::size_t max_depth = 0;
+    std::size_t capacity = 0;
+
+    void attach(const BacklogProbe& p) noexcept {
+        probe.emplace(p);
+        capacity = p.capacity();
+    }
+    bool next(Command& out) noexcept {
+        if (next_index == commands.size()) {
+            return false;
+        }
+        const std::size_t depth = probe->depth();
+        if (depth > max_depth) {
+            max_depth = depth;
+        }
+        out = commands[next_index];
+        ++next_index;
+        return true;
+    }
+};
+
+// Slow, and counts the hook calls.
+struct HookedHandler {
+    std::uint64_t messages = 0;
+    std::uint64_t batch_ends = 0;
+    std::uint64_t idles = 0;
+    std::uint64_t messages_at_last_batch_end = 0;
+    bool end_seen_before_batch_end = false;
+
+    void on_message(const Outbound& message) noexcept {
+        ++messages;
+        if (message.end_of_stream()) {
+            end_seen_before_batch_end = true;
+        }
+        if (messages % 64 == 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+    }
+    void on_batch_end() noexcept {
+        ++batch_ends;
+        messages_at_last_batch_end = messages;
+    }
+    void on_idle() noexcept { ++idles; }
+};
+
+static_assert(AcceptsBacklogProbe<ProbingSource>);
+static_assert(HasBatchEnd<HookedHandler>);
+static_assert(HasIdle<HookedHandler>);
+static_assert(!AcceptsBacklogProbe<VectorSource>);
+static_assert(!HasBatchEnd<CollectingHandler>);
+
+TEST(PipelineTest, ProbeAndHandlerHooks) {
+    // Enough orders that a slow handler backs the 16-slot command ring up.
+    std::vector<Command> commands;
+    for (OrderId id = 1; id <= 20'000; ++id) {
+        commands.push_back(Command::add_limit(id, Side::Buy, 100 + static_cast<Price>(id % 50),
+                                              1));
+        commands.push_back(Command::cancel(id));
+    }
+    ProbingSource source{commands};
+    HookedHandler handler;
+    PipelineConfig config;
+    config.book = kBook;
+    Pipeline<ProbingSource, HookedHandler, 16, 16> pipeline(config, source, handler);
+    ASSERT_TRUE(source.probe.has_value()) << "attach() runs in the constructor";
+    EXPECT_EQ(source.capacity, 16U);
+    EXPECT_EQ(source.probe->depth(), 0U);
+    ASSERT_TRUE(pipeline.start());
+    pipeline.go();
+    pipeline.join();
+
+    EXPECT_GT(source.max_depth, 8U) << "the probe must see the ring back up";
+    EXPECT_LE(source.max_depth, 16U);
+    EXPECT_GT(handler.batch_ends, 0U);
+    EXPECT_TRUE(handler.end_seen_before_batch_end);
+    EXPECT_EQ(handler.messages_at_last_batch_end, handler.messages)
+        << "the batch holding the end marker gets its on_batch_end too";
+    EXPECT_GT(handler.idles, 0U);
 }
 
 }  // namespace
