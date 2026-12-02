@@ -30,12 +30,15 @@ inline constexpr std::size_t kCacheLineSize = 64;
 //       37     3  (padding)
 //
 // Cache lines: orders are stored contiguously (see OrderPool). With a 40-byte
-// stride, 8 orders fill exactly 5 cache lines, and 3 of every 8 straddle a
+// stride, 8 orders fill exactly 5 cache lines, and half of them straddle a
 // line boundary, so touching one of those can cost two cache misses instead
 // of one. alignas(64) would guarantee one line per order, but at 64 B instead
-// of 40 B (60% more memory) fewer orders fit in each cache level and the TLB,
-// and the book as a whole misses more often. Phase 2 revisits this with
-// benchmark data.
+// of 40 B (60% more memory) fewer orders fit in each cache level and the TLB.
+//
+// Measured (docs/order-layout.md): 40 B is 8-14% faster on random cancels
+// while the book fits in L2/L3, and ties with 64 B past L3, where DRAM and
+// TLB misses dominate and a straddling order's two adjacent lines are
+// fetched together. So 40 B it is.
 //
 // TACHYON_ORDER_ALIGN exists only so bench/order_layout_bench.cpp can build
 // the alternative layout for comparison. Never set it in a build that also

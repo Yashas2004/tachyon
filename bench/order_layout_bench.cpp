@@ -8,7 +8,7 @@
 // Each benchmark takes the number of resting orders as its argument, from a
 // book that fits in L2 to one far past L3:
 //   resting   Orders at 40 B / 64 B   id map
-//     10K        0.4 MB /  0.6 MB     0.5 MB   fits L2 (2 MB per core)
+//     10K        0.4 MB /  0.6 MB     0.5 MB   fits L2 (1.25 MB per P-core)
 //    100K          4 MB /  6.4 MB       4 MB   fits L3 (20 MB)
 //    300K         12 MB /   19 MB       8 MB   40 B fits L3 together with the map; 64 B doesn't
 //      1M         40 MB /   64 MB      32 MB   past L3 either way
