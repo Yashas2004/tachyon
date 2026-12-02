@@ -21,6 +21,7 @@ add_executable(tachyon_tests
     flowgen_test.cpp
     net_framing_fuzz_test.cpp
     net_gateway_test.cpp
+    net_integration_test.cpp
     net_publisher_test.cpp
     net_server_test.cpp
     net_protocol_test.cpp
@@ -52,10 +53,13 @@ gtest_discover_tests(tachyon_tests)
 # A label on the executable rather than a per-test filter list means a new
 # stress test only has to be added here to be labelled.
 add_executable(tachyon_stress_tests
+    net_loopback_stress_test.cpp
     pipeline_stress_test.cpp
     spsc_ring_stress_test.cpp)
 target_link_libraries(tachyon_stress_tests PRIVATE
     tachyon::tachyon
+    tachyon::flowgen
+    tachyon::net
     GTest::gtest_main)
 tachyon_set_warnings(tachyon_stress_tests)
 
@@ -63,20 +67,24 @@ tachyon_set_warnings(tachyon_stress_tests)
 # (ASan) to 30x (TSan), so they get less work, chosen so each sanitizer
 # preset's whole suite stays within ~30 s (measured: ~25 s on WSL2, of which
 # these tests are about half). Environment variables override at run time:
-# TACHYON_SPSC_ITEMS and TACHYON_PIPELINE_COMMANDS.
+# TACHYON_SPSC_ITEMS, TACHYON_PIPELINE_COMMANDS and TACHYON_NET_COMMANDS.
 if(TACHYON_SANITIZER STREQUAL "tsan")
     set(spsc_stress_items 2000000)
     set(pipeline_test_commands 50000)
+    set(net_test_commands 20000)
 elseif(TACHYON_SANITIZER STREQUAL "asan-ubsan")
     set(spsc_stress_items 12000000)
     set(pipeline_test_commands 100000)
+    set(net_test_commands 50000)
 else()
     set(spsc_stress_items 100000000)
     set(pipeline_test_commands 1000000)
+    set(net_test_commands 200000)
 endif()
 target_compile_definitions(tachyon_stress_tests PRIVATE
     TACHYON_SPSC_STRESS_ITEMS=${spsc_stress_items}
-    TACHYON_PIPELINE_TEST_COMMANDS=${pipeline_test_commands})
+    TACHYON_PIPELINE_TEST_COMMANDS=${pipeline_test_commands}
+    TACHYON_NET_TEST_COMMANDS=${net_test_commands})
 
 gtest_discover_tests(tachyon_stress_tests
     PROPERTIES LABELS stress)

@@ -7,6 +7,7 @@
 #include "tachyon/net/codec.hpp"
 #include "tachyon/net/frame_assembler.hpp"
 #include "tachyon/net/protocol.hpp"
+#include "tachyon/pipeline_messages.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -177,5 +179,56 @@ private:
     std::array<std::byte, 1 << 16> storage_{};
     FrameAssembler assembler_;
 };
+
+// Sends an engine command (as flowgen produces) as the equivalent request,
+// with the command's id as the client order id.
+inline bool send_command(TestClient& client, const Command& command) {
+    const std::uint8_t side = command.side == Side::Buy ? kSideBuy : kSideSell;
+    switch (command.type) {
+        case CommandType::AddLimit: {
+            NewLimit m;
+            m.coid = command.id;
+            m.price = command.price;
+            m.qty = command.qty;
+            m.side = side;
+            return client.send(m);
+        }
+        case CommandType::AddMarket: {
+            NewMarket m;
+            m.coid = command.id;
+            m.qty = command.qty;
+            m.side = side;
+            return client.send(m);
+        }
+        case CommandType::Cancel: {
+            Cancel m;
+            m.coid = command.id;
+            return client.send(m);
+        }
+        case CommandType::Reduce: {
+            Reduce m;
+            m.coid = command.id;
+            m.reduce_by = command.qty;
+            return client.send(m);
+        }
+        case CommandType::Shutdown:
+        case CommandType::Passthrough:
+            break;
+    }
+    return false;
+}
+
+// Logs on and returns the connection number from the LogonAck, or nullopt
+// if the server closed the connection instead (refused).
+inline std::optional<std::uint16_t> try_logon(TestClient& client) {
+    if (!client.connected() || !client.logon()) {
+        return std::nullopt;
+    }
+    const std::vector<Report> ack = client.read(1);
+    if (ack.size() != 1 || ack[0].type != MsgType::LogonAck) {
+        return std::nullopt;
+    }
+    return ack[0].as<LogonAck>().session_id;
+}
 
 }  // namespace tachyon::net::test
