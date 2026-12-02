@@ -23,6 +23,12 @@
 //   Stall/*                 Latency at 1M/s, with the publisher busy for
 //                           50 us every 10K messages, with default and with
 //                           small rings.
+//   Environment/SchedulingGaps
+//                           no pipeline: a pinned thread on each of the
+//                           three CPUs spins reading the clock and counts
+//                           the gaps where it did not run. On a shared host
+//                           (WSL2) those gaps, not the pipeline, set the
+//                           latency tail; this puts a number on them.
 //
 // Each run (one benchmark iteration) builds a fresh pipeline with an empty
 // book, so every repetition replays exactly the same stream. Timing is
@@ -42,6 +48,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -295,6 +302,54 @@ void BM_SingleThread(benchmark::State& state) {
                             static_cast<std::int64_t>(commands.size()));
 }
 
+// Spins on each pipeline CPU in turn for 0.5 s, reading the clock in a
+// tight loop. Consecutive reads are normally ~20 ns apart; a longer gap
+// means the thread was not running (the host or the guest kernel took the
+// CPU). Reported per run, summed over the three CPUs.
+void BM_SchedulingGaps(benchmark::State& state) {
+    if (g_cpus.size() < 3) {
+        state.SkipWithError("needs three CPUs to pin to");
+        return;
+    }
+    constexpr std::uint64_t kSpinNs = 500'000'000;
+    std::uint64_t over_10us = 0;
+    std::uint64_t over_100us = 0;
+    std::uint64_t over_1ms = 0;
+    std::uint64_t lost_ns = 0;
+    std::uint64_t worst_ns = 0;
+    for (auto _ : state) {
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t c = 0; c < 3; ++c) {
+            std::thread spinner([&, cpu = g_cpus[c]] {
+                (void)tachyon::pin_current_thread(cpu);
+                std::uint64_t previous = now_ns();
+                const std::uint64_t end = previous + kSpinNs;
+                while (previous < end) {
+                    const std::uint64_t now = now_ns();
+                    const std::uint64_t gap = now - previous;
+                    if (gap > 10'000) {
+                        ++over_10us;
+                        lost_ns += gap;
+                    }
+                    over_100us += gap > 100'000 ? 1 : 0;
+                    over_1ms += gap > 1'000'000 ? 1 : 0;
+                    worst_ns = gap > worst_ns ? gap : worst_ns;
+                    previous = now;
+                }
+            });
+            spinner.join();
+        }
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        state.SetIterationTime(elapsed.count());
+    }
+    const auto runs = static_cast<double>(state.iterations());
+    state.counters["gaps_over_10us_per_s"] = static_cast<double>(over_10us) / (1.5 * runs);
+    state.counters["gaps_over_100us_per_s"] = static_cast<double>(over_100us) / (1.5 * runs);
+    state.counters["gaps_over_1ms_per_s"] = static_cast<double>(over_1ms) / (1.5 * runs);
+    state.counters["lost_pct"] = 100.0 * static_cast<double>(lost_ns) / (1.5e9 * runs);
+    state.counters["worst_us"] = static_cast<double>(worst_ns) / 1000.0;
+}
+
 void register_all() {
     auto add = [](const char* name, auto fn) {
         benchmark::RegisterBenchmark(name, fn)->UseManualTime()->Unit(benchmark::kMillisecond);
@@ -329,6 +384,7 @@ void register_all() {
     stall.stall_ns = 50'000;
     add("Stall/DefaultRings", [stall](benchmark::State& s) { run(s, stall); });
     add("Stall/SmallRings64", [stall](benchmark::State& s) { run<64, 64>(s, stall); });
+    add("Environment/SchedulingGaps", BM_SchedulingGaps);
 }
 
 }  // namespace
