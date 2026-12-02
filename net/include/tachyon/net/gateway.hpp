@@ -1,0 +1,175 @@
+#pragma once
+
+// The TCP gateway: the pipeline's command source (CommandSource and
+// AcceptsBacklogProbe in pipeline.hpp). It runs on the pipeline's gateway
+// thread and owns the listening socket, the epoll instance and the read
+// side of every session.
+//
+// Each next() call returns one Command decoded from some session's bytes:
+// an order request, or a Passthrough carrying a session control message
+// (control.hpp). It busy-polls; nothing blocks.
+//
+// Reading: edge-triggered epoll. An edge says "new bytes arrived" once, so
+// after one the gateway reads that socket until EAGAIN, or until it decides
+// to stop early (backpressure); a session that may still have unread bytes
+// stays on a ready list, because no further edge will come for them.
+//
+// Backpressure: when the command ring passes the high-water mark, the
+// gateway stops taking frames from sessions (and so stops reading sockets)
+// until the ring drains below the low-water mark. Unread bytes then fill
+// the session's socket receive buffer, the kernel shrinks the advertised
+// TCP window, and the client's sends block: load pushes back on whoever
+// produces it, and nothing is dropped. The ring depth comes from the
+// pipeline's BacklogProbe, read only when the gateway's own count of
+// commands pushed since the last read says the mark may have been reached.
+//
+// Ownership of session state (see also shared_state.hpp, docs/network.md):
+//   gateway only    epoll, listener, slot state, receive buffer and frame
+//                   assembler, expected inbound seq, ready list
+//   fd              opened and registered by the gateway; after SessionOpen
+//                   the publisher also writes to it and is the one to
+//                   close() it (after SessionClose), so a fd number is never
+//                   recycled while either thread might still use it. A
+//                   session that never logged on is closed by the gateway.
+//
+// No allocation after construction: slots, buffers and the ready list are
+// all sized up front. accept() may only take a free pre-allocated slot.
+
+#include "tachyon/net/control.hpp"
+#include "tachyon/net/frame_assembler.hpp"
+#include "tachyon/net/shared_state.hpp"
+#include "tachyon/pipeline.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace tachyon::net {
+
+struct GatewayConfig {
+    std::uint16_t port = 0;     // 0: an ephemeral port, see TcpGateway::port()
+    bool loopback_only = true;  // bind 127.0.0.1 rather than every address
+    std::size_t recv_buffer_bytes = 64 * 1024;
+    // Command ring depth at which reading stops, and below which it
+    // resumes. Defaults suit the server's 512-slot ring (server.hpp).
+    std::size_t high_water = 384;
+    std::size_t low_water = 128;
+    // While sessions keep it busy, the gateway still checks epoll for new
+    // connections and readiness every this many commands.
+    std::size_t poll_every = 64;
+};
+
+// Counted on the gateway thread; read them only after the pipeline joined.
+struct GatewayStats {
+    std::uint64_t accepted = 0;            // connections given a slot
+    std::uint64_t refused_no_slot = 0;     // closed at accept: all slots busy
+    std::uint64_t refused_no_number = 0;   // closed at Logon: no connection number free
+    std::uint64_t logons = 0;
+    std::uint64_t frames = 0;              // complete frames decoded
+    std::uint64_t commands = 0;            // order commands (excl. control)
+    std::uint64_t gateway_rejects = 0;     // ClientOrderIdTooLarge, BadSide
+    std::uint64_t closed_logout = 0;
+    std::uint64_t closed_eof = 0;          // peer closed, or a socket error
+    std::uint64_t closed_malformed = 0;    // bad header
+    std::uint64_t closed_protocol = 0;     // bad seq, message before Logon, ...
+    std::uint64_t pauses = 0;              // high-water mark reached
+    std::uint64_t paused_ns = 0;           // time spent not reading
+};
+
+class TcpGateway {
+public:
+    // Opens, binds and listens, and allocates every slot. Throws
+    // std::system_error if the socket setup fails (startup only).
+    TcpGateway(const GatewayConfig& config, SharedSessionState& shared);
+    // Closes the listener, epoll, and the fds of sessions that never logged
+    // on (the publisher owns the others).
+    ~TcpGateway();
+
+    TcpGateway(const TcpGateway&) = delete;
+    TcpGateway& operator=(const TcpGateway&) = delete;
+    TcpGateway(TcpGateway&&) = delete;
+    TcpGateway& operator=(TcpGateway&&) = delete;
+
+    // The bound port (useful when the config asked for port 0).
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+
+    // From any thread: next() returns false soon after, which ends the
+    // pipeline's command stream.
+    void request_stop() noexcept { stop_.store(true, std::memory_order_relaxed); }
+
+    // CommandSource.
+    void attach(const BacklogProbe& probe) noexcept { probe_.emplace(probe); }
+    [[nodiscard]] bool next(Command& out) noexcept;
+
+    [[nodiscard]] const GatewayStats& stats() const noexcept { return stats_; }
+
+private:
+    enum class SlotState : std::uint8_t {
+        Free,        // unused
+        AwaitLogon,  // connected; the gateway owns the fd
+        Open,        // logged on; the publisher also writes to the fd
+        Releasing,   // SessionClose sent; free once the publisher releases it
+    };
+
+    struct Slot {
+        explicit Slot(std::span<std::byte> buffer) noexcept
+            : assembler(buffer, Direction::ClientToServer) {}
+        FrameAssembler assembler;
+        int fd = -1;
+        SlotState state = SlotState::Free;
+        std::uint16_t number = 0;
+        std::uint32_t expected_seq = 1;
+        bool readable = false;  // the socket may hold unread bytes
+        bool in_ready = false;
+    };
+
+    bool backpressure_allows_reading() noexcept;
+    void poll_events() noexcept;
+    void accept_connections() noexcept;
+    // Takes at most one command from the slot at the ready list's cursor.
+    bool step(Command& out) noexcept;
+    // Handles one complete frame; true if it produced `out`.
+    bool handle_frame(std::uint32_t slot_index, const FrameAssembler::Next& frame,
+                      Command& out) noexcept;
+    bool handle_logon(std::uint32_t slot_index, std::span<const std::byte> frame,
+                      Command& out) noexcept;
+    // Closes the session; true if that produced a SessionClose in `out`.
+    bool close_session(std::uint32_t slot_index, std::uint64_t& reason_counter,
+                       Command& out) noexcept;
+    bool reject(Slot& slot, std::uint32_t slot_index, std::uint64_t coid, RejectReason reason,
+                MsgType type, Command& out) noexcept;
+    std::optional<std::uint32_t> free_slot() noexcept;
+    std::optional<std::uint16_t> take_number() noexcept;
+    void mark_ready(std::uint32_t slot_index) noexcept;
+    void unmark_ready(std::size_t position) noexcept;
+
+    GatewayConfig config_;
+    SharedSessionState& shared_;
+    int listen_fd_ = -1;
+    int epoll_fd_ = -1;
+    std::uint16_t port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::optional<BacklogProbe> probe_;
+
+    std::vector<std::byte> buffers_;  // every slot's receive buffer, back to back
+    std::vector<Slot> slots_;
+    std::vector<std::uint32_t> ready_;  // slots with buffered or unread bytes
+    std::size_t ready_count_ = 0;
+    std::size_t cursor_ = 0;  // round-robin position in ready_
+    std::uint32_t next_number_ = 0;
+
+    // Backpressure: an upper bound on the ring depth, from the last probe
+    // reading plus the commands pushed since (the book can only lower it).
+    std::size_t last_depth_ = 0;
+    std::size_t pushed_since_probe_ = 0;
+    bool paused_ = false;
+    std::uint64_t pause_started_ns_ = 0;
+    std::size_t since_poll_ = 0;
+
+    GatewayStats stats_;
+};
+
+}  // namespace tachyon::net
