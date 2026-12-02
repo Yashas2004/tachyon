@@ -1,0 +1,419 @@
+#pragma once
+
+// A three-stage matching pipeline, one pinned thread per stage, connected by
+// SPSC rings:
+//
+//   gateway --Command ring--> book --Outbound ring--> publisher
+//
+//   gateway    pulls commands from a CommandSource, optionally timestamps
+//              them, and pushes them to the book.
+//   book       applies each command to the OrderBook and pushes every event
+//              it produces, tagged with its command (see Outbound).
+//   publisher  hands every Outbound to a MessageHandler.
+//
+// Why split the work this way: the book is the one stage that must be
+// single-threaded (price-time priority is a total order), so everything that
+// is not matching (decoding and validating input, encoding and sending
+// output) moves to other cores, and the book's core does nothing else. The
+// price is two cross-core handoffs per command, each a few hundred ns on
+// this hardware (docs/spsc-ring.md), traded for a book thread whose caches
+// hold only the book.
+//
+// Hot loops: no allocation, no locks, no exceptions, no virtual calls. The
+// source and handler are template parameters, so their calls are direct and
+// inlinable. Everything is allocated in the constructor and start().
+//
+// Backpressure: nothing is ever dropped. A stage that finds its output ring
+// full spins until there is room, and counts the spins. So a slow publisher
+// first fills the event ring, then stalls the book, which stops draining the
+// command ring, which fills and stalls the gateway. In a networked gateway
+// that stall is "stop reading the socket", and TCP flow control pushes the
+// backpressure on to the client. Dropping is never acceptable here: a
+// dropped command is a lost order, and a dropped event is a trade the
+// client never hears about.
+
+#include "tachyon/cpu.hpp"
+#include "tachyon/events.hpp"
+#include "tachyon/order_book.hpp"
+#include "tachyon/pipeline_messages.hpp"
+#include "tachyon/spsc_ring.hpp"
+
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cassert>
+#include <chrono>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <thread>
+
+namespace tachyon {
+
+// Where commands come from. next() fills `out` and returns true, or returns
+// false once the stream is over (the gateway then sends Shutdown). A source
+// may set out.ingress_ns itself (a paced load generator stamps the time it
+// was scheduled to send, see PipelineConfig::stamp_every); otherwise it
+// leaves it 0.
+template <typename S>
+concept CommandSource = requires(S& source, Command& out) {
+    { source.next(out) } noexcept -> std::same_as<bool>;
+};
+
+// Where events go. Receives every Outbound in order, including the final
+// one with kEndOfStream set, after which nothing more arrives.
+template <typename H>
+concept MessageHandler = requires(H& handler, const Outbound& message) {
+    { handler.on_message(message) } noexcept;
+};
+
+// steady_clock in nanoseconds. On Linux x86 this is a vDSO call that reads
+// the TSC: no system call, but ~15-18 ns on this machine (docs/spsc-ring.md),
+// which is why the pipeline only reads it when asked to (stamp_every).
+// steady_clock is consistent across cores (invariant TSC), so a time taken
+// on the gateway's core can be subtracted from one taken on the publisher's.
+inline std::uint64_t now_ns() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+struct PipelineConfig {
+    BookConfig book;
+    // Logical CPU for each stage's thread, or -1 to leave it unpinned.
+    // Choose them before any thread pins itself (see cpu.hpp).
+    int gateway_cpu = -1;
+    int book_cpu = -1;
+    int publisher_cpu = -1;
+    // Which commands the gateway timestamps (Command::ingress_ns), for the
+    // handler to measure latency:
+    //   0  none. No clock reads at all, for pure throughput runs: at ~16 ns
+    //      per read, stamping every command would itself cap throughput and
+    //      inflate every number.
+    //   N  every Nth command (N a power of two, so the check is a mask).
+    //   1  every command.
+    // The gateway never overwrites a stamp the source already set, so a
+    // paced source can stamp its scheduled send times instead (see
+    // CommandSource).
+    std::uint32_t stamp_every = 0;
+    // Seq of the first command. Normally 0; tests start near the top of the
+    // range to cross the uint32 wrap (see Seq).
+    Seq first_seq = 0;
+};
+
+// What each stage counted. Each field is written only by its stage's thread
+// and must only be read after join(), whose thread joins make those plain
+// writes visible to the caller.
+struct PipelineStats {
+    std::uint64_t commands = 0;              // applied by the book (Shutdown excluded)
+    std::uint64_t events = 0;                // pushed by the book (end marker excluded)
+    std::uint64_t cmd_ring_full_spins = 0;   // gateway spins on a full command ring
+    std::uint64_t event_ring_full_spins = 0; // book spins on a full event ring
+    std::uint64_t messages_delivered = 0;    // handed to the handler, end marker included
+};
+
+// The book's EventSink: turns each Event into an Outbound and pushes it to
+// the event ring.
+//
+// One-event lookahead: an event is held back until the next one arrives, so
+// that when the command finishes (end_command()), the held event is known to
+// be its last and goes out with kLastOfCommand set. That marks command
+// boundaries without sending an extra message per command, at the cost of
+// delaying each event until the next one exists, which is at most the rest
+// of one command's matching.
+template <std::size_t EventCapacity>
+class RingSink {
+public:
+    using Ring = SpscRing<Outbound, EventCapacity>;
+
+    explicit RingSink(Ring& ring) noexcept : ring_(ring) {}
+
+    void begin_command(Seq seq, std::uint64_t ingress_ns) noexcept {
+        seq_ = seq;
+        ingress_ns_ = ingress_ns;
+    }
+
+    void on_event(const Event& event) noexcept {
+        if (has_pending_) {
+            push(pending_);
+        }
+        pending_.event = event;
+        pending_.ingress_ns = ingress_ns_;
+        pending_.seq = seq_;
+        pending_.flags = 0;
+        has_pending_ = true;
+    }
+
+    // Every command produces at least one event (Accepted, Rejected,
+    // Cancelled or Reduced), so there is always a pending one here.
+    void end_command() noexcept {
+        assert(has_pending_);
+        pending_.flags = Outbound::kLastOfCommand;
+        push(pending_);
+        has_pending_ = false;
+    }
+
+    void end_of_stream(Seq seq) noexcept {
+        assert(!has_pending_);
+        Outbound end;
+        end.seq = seq;
+        end.flags = Outbound::kEndOfStream;
+        // Not counted as an event, but pushed the same way: it must not
+        // overtake anything still queued, and it must not be dropped.
+        while (!ring_.try_push(end)) {
+            ++full_spins_;
+            cpu_relax();
+        }
+    }
+
+    [[nodiscard]] std::uint64_t events() const noexcept { return events_; }
+    [[nodiscard]] std::uint64_t full_spins() const noexcept { return full_spins_; }
+
+private:
+    void push(const Outbound& message) noexcept {
+        // Full ring: wait for the publisher, never drop (see the header
+        // comment). cpu_relax() keeps the spin from flooding the core with
+        // loads of the ring's head line, which the publisher is writing.
+        while (!ring_.try_push(message)) {
+            ++full_spins_;
+            cpu_relax();
+        }
+        ++events_;
+    }
+
+    Ring& ring_;
+    Outbound pending_{};
+    bool has_pending_ = false;
+    Seq seq_ = 0;
+    std::uint64_t ingress_ns_ = 0;
+    std::uint64_t events_ = 0;
+    std::uint64_t full_spins_ = 0;
+};
+
+// Ring sizes, by default:
+//   Commands: 4096 x 32 B = 128 KiB. The book drains commands faster than a
+//     gateway produces them in normal running, so this ring only fills when
+//     the book is stalled behind the publisher.
+//   Events: 16384 x 48 B = 768 KiB. Sized to absorb a publisher stall
+//     without stalling the book: a 50 us stall fills it only at more than
+//     16384 / 50 us = ~330M events/s, far above what the book produces, so
+//     a stall of that length never reaches matching. A ring this size no
+//     longer fits in L2 (2 MiB per P-core here, shared with everything
+//     else), but in normal running only the few lines around head and tail
+//     are hot.
+// BatchPop: the book stage drains up to kBatch commands per pop (one head_
+//     store per batch, see SpscRing::try_pop_batch); false pops one at a
+//     time, for comparison in the benchmark.
+template <CommandSource Source, MessageHandler Handler, std::size_t CommandCapacity = 4096,
+          std::size_t EventCapacity = 16384, bool BatchPop = true>
+class Pipeline {
+public:
+    using CommandRing = SpscRing<Command, CommandCapacity>;
+    using EventRing = SpscRing<Outbound, EventCapacity>;
+    using Sink = RingSink<EventCapacity>;
+    using Book = OrderBook<Sink>;
+
+    // Most commands or events taken from a ring in one pop.
+    static constexpr std::size_t kBatch = 64;
+
+    // Allocates the rings and the book. Throws std::invalid_argument for a
+    // bad config (as OrderBook does): construction is setup, not hot path.
+    // The source and handler are used by reference from the stage threads,
+    // and must outlive join().
+    Pipeline(const PipelineConfig& config, Source& source, Handler& handler)
+        : config_(checked(config)),
+          source_(source),
+          handler_(handler),
+          commands_(std::make_unique<CommandRing>()),
+          events_(std::make_unique<EventRing>()),
+          sink_(*events_),
+          book_(std::make_unique<Book>(config.book, sink_)) {}
+
+    Pipeline(const Pipeline&) = delete;
+    Pipeline& operator=(const Pipeline&) = delete;
+    Pipeline(Pipeline&&) = delete;
+    Pipeline& operator=(Pipeline&&) = delete;
+
+    // Runs a started pipeline to completion rather than leaving its threads
+    // waiting at the start gate forever.
+    ~Pipeline() {
+        if (started_ && !joined_) {
+            go();
+            join();
+        }
+    }
+
+    // Spawns the three threads and returns once each has pinned itself and
+    // is waiting at the start gate. Thread creation allocates and pinning
+    // makes system calls; doing both here keeps them out of everything that
+    // happens after go(). Returns false if any requested pin failed (the
+    // pipeline still runs, unpinned there).
+    bool start() {
+        assert(!started_);
+        started_ = true;
+        threads_[0] =
+            std::thread([this] { stage(config_.gateway_cpu, [this] { run_gateway(); }); });
+        threads_[1] = std::thread([this] { stage(config_.book_cpu, [this] { run_book(); }); });
+        threads_[2] =
+            std::thread([this] { stage(config_.publisher_cpu, [this] { run_publisher(); }); });
+        // acquire: pairs with each stage's release increment, so the pin
+        // results they stored before it are visible below.
+        while (ready_.load(std::memory_order_acquire) < 3) {
+            std::this_thread::yield();
+        }
+        return pin_failures_.load(std::memory_order_relaxed) == 0;
+    }
+
+    // Opens the start gate: the gateway starts pulling from the source.
+    void go() noexcept {
+        // release: everything the caller did before go() (filling a source,
+        // arming a counter) happens-before the stages' first steps.
+        go_.store(true, std::memory_order_release);
+    }
+
+    // Waits for the stream to drain: the source ran dry, Shutdown went
+    // through the book, and the publisher delivered the end marker.
+    void join() {
+        for (std::thread& thread : threads_) {
+            thread.join();
+        }
+        joined_ = true;
+    }
+
+    // Valid after join().
+    [[nodiscard]] const PipelineStats& stats() const noexcept { return stats_; }
+    // The book, for inspection before go() or after join() only: during the
+    // run it belongs to the book thread.
+    [[nodiscard]] const Book& book() const noexcept { return *book_; }
+
+private:
+    static PipelineConfig checked(const PipelineConfig& config) {
+        if (config.stamp_every != 0 && !std::has_single_bit(config.stamp_every)) {
+            throw std::invalid_argument("PipelineConfig: stamp_every must be 0 or a power of two");
+        }
+        return config;
+    }
+
+    template <typename Body>
+    void stage(int cpu, Body body) noexcept {
+        if (cpu >= 0 && !pin_current_thread(cpu)) {
+            pin_failures_.fetch_add(1, std::memory_order_relaxed);
+        }
+        ready_.fetch_add(1, std::memory_order_release);
+        // The gate is a short spin (start() to go()); cpu_relax() keeps it
+        // from starving a sibling hyperthread.
+        while (!go_.load(std::memory_order_acquire)) {
+            cpu_relax();
+        }
+        body();
+    }
+
+    void run_gateway() noexcept {
+        // stamp_every is a power of two, so "every Nth" is a mask test, and
+        // with stamping off the branch is perfectly predicted.
+        const bool stamping = config_.stamp_every != 0;
+        const std::uint64_t mask = stamping ? config_.stamp_every - 1 : 0;
+        std::uint64_t count = 0;
+        std::uint64_t full_spins = 0;
+        Command command;
+        while (source_.next(command)) {
+            if (stamping && (count & mask) == 0 && command.ingress_ns == 0) {
+                // Stamped as the command enters, before the push: any time
+                // spent waiting for room in the ring counts as latency, which
+                // is what a client would see.
+                command.ingress_ns = now_ns();
+            }
+            ++count;
+            while (!commands_->try_push(command)) {
+                ++full_spins;
+                cpu_relax();
+            }
+        }
+        const Command shutdown = Command::shutdown();
+        while (!commands_->try_push(shutdown)) {
+            ++full_spins;
+            cpu_relax();
+        }
+        stats_.cmd_ring_full_spins = full_spins;
+    }
+
+    void run_book() noexcept {
+        std::array<Command, kBatch> batch;
+        Seq seq = config_.first_seq;
+        std::uint64_t applied = 0;
+        while (true) {
+            std::size_t n = 0;
+            if constexpr (BatchPop) {
+                n = commands_->try_pop_batch(batch);
+            } else if (commands_->try_pop(batch[0])) {
+                n = 1;
+            }
+            if (n == 0) {
+                // Nothing to do: the book only ever waits for the gateway.
+                // PAUSE adds up to ~40 ns before noticing new work, in return
+                // for not hammering the ring's tail line while the gateway
+                // writes it.
+                cpu_relax();
+                continue;
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                const Command& command = batch[i];
+                if (command.type == CommandType::Shutdown) {
+                    // The gateway sends nothing after Shutdown, so it is the
+                    // last command in this batch.
+                    sink_.end_of_stream(seq);
+                    stats_.commands = applied;
+                    stats_.events = sink_.events();
+                    stats_.event_ring_full_spins = sink_.full_spins();
+                    return;
+                }
+                sink_.begin_command(seq, command.ingress_ns);
+                (void)apply(*book_, command);
+                sink_.end_command();
+                ++seq;  // wraps by design (see Seq)
+                ++applied;
+            }
+        }
+    }
+
+    void run_publisher() noexcept {
+        std::array<Outbound, kBatch> batch;
+        std::uint64_t delivered = 0;
+        while (true) {
+            const std::size_t n = events_->try_pop_batch(batch);
+            if (n == 0) {
+                cpu_relax();
+                continue;
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                handler_.on_message(batch[i]);
+                ++delivered;
+                if (batch[i].end_of_stream()) {
+                    stats_.messages_delivered = delivered;
+                    return;
+                }
+            }
+        }
+    }
+
+    PipelineConfig config_;
+    Source& source_;
+    Handler& handler_;
+    std::unique_ptr<CommandRing> commands_;
+    std::unique_ptr<EventRing> events_;
+    Sink sink_;  // used only by the book thread
+    std::unique_ptr<Book> book_;
+    std::array<std::thread, 3> threads_;
+    std::atomic<int> ready_{0};
+    std::atomic<int> pin_failures_{0};
+    std::atomic<bool> go_{false};
+    bool started_ = false;
+    bool joined_ = false;
+    // Each field written by one stage, read after join() (see PipelineStats).
+    PipelineStats stats_;
+};
+
+}  // namespace tachyon
