@@ -96,6 +96,41 @@ public:
         return Status::Ok;
     }
 
+    // Adds a market order: it trades against the opposite side at any price
+    // and never rests. Whatever cannot be filled is cancelled immediately
+    // (Cancelled event, price 0), so a market order on an empty book produces
+    // Accepted followed by Cancelled.
+    //
+    // Checked in this order: ZeroQuantity, OrderIdOutOfRange,
+    // DuplicateOrderId. Even though a market order never rests, its id must
+    // not clash with a live order, or fill events would be ambiguous.
+    [[nodiscard]] Status add_market(OrderId id, Side side, Qty qty) noexcept {
+        Status status = Status::Ok;
+        if (qty == 0) {
+            status = Status::ZeroQuantity;
+        } else {
+            status = check_new_id(id);
+        }
+        if (status != Status::Ok) {
+            sink_.on_event(Event::rejected(id, status, side, 0, qty));
+            return status;
+        }
+
+        sink_.on_event(Event::accepted(id, side, 0, qty));
+        // A market order is matched as a limit order at the worst price the
+        // book can hold, so it may trade at every level in range and the
+        // matching loop needs no special case.
+        std::int64_t limit_index = 0;  // sell: willing to go down to min_price
+        if (side == Side::Buy) {
+            limit_index = num_levels_ - 1;  // buy: willing to pay up to max_price
+        }
+        const Qty remaining = match(id, side, limit_index, qty);
+        if (remaining > 0) {
+            sink_.on_event(Event::cancelled(id, side, 0, remaining));
+        }
+        return Status::Ok;
+    }
+
     // Removes a resting order. O(1): the id lookup finds the order and the
     // intrusive links unlink it from anywhere in its level's queue.
     [[nodiscard]] Status cancel(OrderId id) noexcept {
