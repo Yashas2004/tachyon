@@ -17,6 +17,7 @@ FetchContent_MakeAvailable(googletest)
 include(GoogleTest)
 
 add_executable(tachyon_tests
+    cpu_test.cpp
     order_book_fuzz_test.cpp
     order_book_test.cpp
     order_id_map_test.cpp
