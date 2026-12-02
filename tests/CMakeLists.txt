@@ -19,6 +19,7 @@ include(GoogleTest)
 add_executable(tachyon_tests
     order_book_fuzz_test.cpp
     order_book_test.cpp
+    order_id_map_test.cpp
     order_pool_test.cpp)
 target_link_libraries(tachyon_tests PRIVATE
     tachyon::tachyon
