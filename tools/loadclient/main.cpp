@@ -124,7 +124,8 @@ public:
         for (std::size_t i = 0; i < coarse_.size(); ++i) {
             seen += coarse_[i];
             if (seen >= target) {
-                return kFineLimitNs + (i + 1) * kCoarseNs;
+                // The bucket's upper edge, but never past the true max.
+                return std::min(kFineLimitNs + (i + 1) * kCoarseNs, max_);
             }
         }
         return max_;
