@@ -1,4 +1,5 @@
-// Proves the order book never allocates after construction.
+// Proves the order book, and the threaded pipeline around it, never
+// allocate after construction.
 //
 // This file replaces the global operator new/delete for the whole test
 // executable, which is why it is built as its own executable: the counting
@@ -9,7 +10,10 @@
 // What this does not see: direct malloc calls. The book is C++ and its only
 // allocations are std::vector storage, which goes through operator new.
 
+#include "tachyon/cpu.hpp"
 #include "tachyon/order_book.hpp"
+#include "tachyon/pipeline.hpp"
+#include "tachyon/pipeline_messages.hpp"
 
 #include <gtest/gtest.h>
 
@@ -326,6 +330,85 @@ TEST(AllocationTest, MillionMixedOperationsAllocateNothing) {
     RecordProperty("cancelled", std::to_string(delta(EventType::Cancelled)));
     RecordProperty("reduced", std::to_string(delta(EventType::Reduced)));
     RecordProperty("book_full", std::to_string(rejects(Status::BookFull)));
+}
+
+// ---- The pipeline ----
+
+Command to_command(const Op& op) {
+    switch (op.kind) {
+        case OpKind::Limit: return Command::add_limit(op.id, op.side, op.price, op.qty);
+        case OpKind::Market: return Command::add_market(op.id, op.side, op.qty);
+        case OpKind::Cancel: return Command::cancel(op.id);
+        case OpKind::Reduce: return Command::reduce(op.id, op.qty);
+    }
+    return Command::cancel(op.id);
+}
+
+struct ArraySource {
+    const Command* begin = nullptr;
+    const Command* end = nullptr;
+    bool next(Command& out) noexcept {
+        if (begin == end) {
+            return false;
+        }
+        out = *begin;
+        ++begin;
+        return true;
+    }
+};
+
+// Counts messages, and closes the counting window the moment the end
+// marker arrives: everything all three stages did between go() and here
+// is inside the window; thread exit and join() are not.
+struct DisarmingHandler {
+    std::uint64_t messages = 0;
+    std::uint64_t fills = 0;
+    std::uint64_t allocations = 0;
+    void on_message(const Outbound& message) noexcept {
+        ++messages;
+        if (message.event.type == EventType::Fill) {
+            ++fills;
+        }
+        if (message.end_of_stream()) {
+            g_armed.store(false, std::memory_order_seq_cst);
+            allocations = g_allocations.load(std::memory_order_relaxed);
+        }
+    }
+};
+
+TEST(AllocationTest, PipelineAllocatesNothingAfterStart) {
+    // The same mixed stream as above, now through all three threads, with
+    // every command timestamped so the clock path is covered too.
+    std::vector<Command> commands;
+    commands.reserve(kMeasuredOps);
+    for (const Op& op : generate_ops(kMeasuredOps)) {
+        commands.push_back(to_command(op));
+    }
+    ArraySource source{commands.data(), commands.data() + commands.size()};
+    DisarmingHandler handler;
+
+    PipelineConfig config;
+    config.book = BookConfig{kMinPrice, kMaxPrice, kCapacity};
+    config.stamp_every = 1;
+    const std::vector<int> cpus = pick_cpus(3);
+    if (cpus.size() == 3) {
+        config.gateway_cpu = cpus[0];
+        config.book_cpu = cpus[1];
+        config.publisher_cpu = cpus[2];
+    }
+    Pipeline<ArraySource, DisarmingHandler> pipeline(config, source, handler);
+    ASSERT_TRUE(pipeline.start());  // threads exist and are pinned
+
+    g_allocations.store(0, std::memory_order_relaxed);
+    g_armed.store(true, std::memory_order_seq_cst);
+    pipeline.go();
+    pipeline.join();
+    g_armed.store(false, std::memory_order_seq_cst);  // in case the end never came
+
+    EXPECT_EQ(handler.allocations, 0U);
+    EXPECT_EQ(pipeline.stats().commands, kMeasuredOps);
+    EXPECT_EQ(handler.messages, pipeline.stats().events + 1);
+    EXPECT_GT(handler.fills, 100'000U) << "the stream must exercise matching";
 }
 
 }  // namespace
