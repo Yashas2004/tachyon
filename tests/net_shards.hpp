@@ -12,6 +12,8 @@
 #include "tachyon/net/shared_state.hpp"
 #include "tachyon/pipeline.hpp"
 
+#include "net_test_client.hpp"
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -19,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -41,6 +44,35 @@ class ShardedServerTest : public ::testing::TestWithParam<std::size_t> {
 protected:
     [[nodiscard]] std::size_t shards() const { return GetParam(); }
 };
+
+// A logged-on client on a chosen shard of a running server. The kernel's
+// SO_REUSEPORT hash decides where a connection lands, so this opens
+// connections until one does (the LogonAck's session id is the connection
+// number, which names the shard); the others log out at once. A refused
+// logon (a number not yet released) is retried too. Empty after 400 tries.
+struct ShardClient {
+    std::unique_ptr<TestClient> client;
+    std::uint16_t number = 0;
+};
+
+template <typename Server>
+ShardClient logon_on_shard(const Server& server, std::size_t shard, int receive_buffer = 0) {
+    for (int attempt = 0; attempt < 400; ++attempt) {
+        auto client = std::make_unique<TestClient>(server.port(), receive_buffer);
+        const std::optional<std::uint16_t> number = try_logon(*client);
+        if (!number) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        if (server.shard_of_number(*number) == shard) {
+            return ShardClient{std::move(client), *number};
+        }
+        (void)client->send(Logout{});
+        (void)client->wait_for_close();
+    }
+    ADD_FAILURE() << "no connection landed on shard " << shard;
+    return {};
+}
 
 // The routing BasicServer uses (server.hpp), written out again here so the
 // tests check it rather than share it: shard s owns connection numbers

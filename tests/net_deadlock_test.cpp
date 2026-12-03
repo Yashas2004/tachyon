@@ -1,12 +1,17 @@
-// Tries to deadlock the server's two threads (DuplexPipeline, io_loop.hpp).
+// Tries to deadlock the server's threads (ShardedPipeline, io_loop.hpp).
 //
-// The I/O thread produces into the command ring and consumes the event
-// ring; the book does the reverse. That cycle deadlocks if the I/O thread
+// Each I/O thread produces into its command ring and consumes its event
+// ring; the book does the reverse. That cycle deadlocks if an I/O thread
 // ever waits: for room in the command ring while the book waits for room
 // in the event ring, or for a client to read while that client waits for
 // the server to read. Both tests run 16-slot rings, so both rings are full
 // again and again, and each would hang (the watchdog then fails it) if the
 // I/O thread waited instead of holding the command and draining.
+//
+// Each runs with one shard and two, with clients wherever the kernel puts
+// them, and again with two shards and the clients forced apart: then the
+// fills of one command land in both shards' event rings, and the book's
+// wait on one ring stalls the other shard too (server.hpp, docs/network.md).
 
 #include "tachyon/net/server.hpp"
 
@@ -21,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <memory>
 #include <span>
 #include <thread>
 #include <vector>
@@ -96,10 +102,23 @@ std::uint64_t read_fills(TestClient& client, std::uint64_t fills) {
     return seen;
 }
 
-class NetDeadlock : public ShardedServerTest {};
-INSTANTIATE_TEST_SUITE_P(Shards, NetDeadlock, kShardCounts, shard_count_name);
+// Where a test's clients log on: wherever the kernel's hash puts them, or
+// on a given shard (two shards only).
+enum class Placement { Anywhere, Apart };
 
-TEST_P(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
+std::unique_ptr<TestClient> connect(const TinyServer& server, Placement placement,
+                                    std::size_t shard, int receive_buffer = 0) {
+    if (placement == Placement::Apart) {
+        return logon_on_shard(server, shard, receive_buffer).client;
+    }
+    auto client = std::make_unique<TestClient>(server.port(), receive_buffer);
+    if (!try_logon(*client).has_value()) {
+        return nullptr;
+    }
+    return client;
+}
+
+void full_rings_both_ways(std::size_t shards, Placement placement) {
     // Inbound backpressure off (high-water mark above the ring's size), so
     // the I/O thread really meets a full command ring; aggressive orders
     // that each fill 40 makers, so one command's events are more than the
@@ -110,7 +129,7 @@ TEST_P(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
     constexpr std::uint64_t kSweeps = kMakers / kPerSweep;
 
     ServerConfig config;
-    config.shards = shards();
+    config.shards = shards;
     config.book = BookConfig{0, 1000, 2048};
     config.max_sessions = 4;
     config.gateway.high_water = 1000;
@@ -119,10 +138,11 @@ TEST_P(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
     server.start();
     server.go();
 
-    TestClient maker(server.port());
-    TestClient taker(server.port());
-    ASSERT_TRUE(try_logon(maker).has_value());
-    ASSERT_TRUE(try_logon(taker).has_value());
+    const std::unique_ptr<TestClient> maker_client = connect(server, placement, 0);
+    const std::unique_ptr<TestClient> taker_client = connect(server, placement, 1);
+    ASSERT_TRUE(maker_client && taker_client);
+    TestClient& maker = *maker_client;
+    TestClient& taker = *taker_client;
 
     // 1000 one-lot sells over 200 levels, in one burst.
     std::vector<NewLimit> sells(kMakers);
@@ -154,9 +174,16 @@ TEST_P(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
     EXPECT_GT(server.pipeline_stats().event_ring_full_spins, 0U);
     EXPECT_GT(server.io_stats().held, 0U);
     EXPECT_EQ(server.publisher_stats().slow_consumer_drops, 0U);
+    if (placement == Placement::Apart) {
+        // The takers' fills filled shard 1's event ring and the makers'
+        // copies shard 0's: the book waited on each.
+        EXPECT_GT(server.sharded_stats().full_spins[0], 0U);
+        EXPECT_GT(server.sharded_stats().full_spins[1], 0U);
+        EXPECT_EQ(server.sharded_stats().cross_shard_copies, kMakers);
+    }
 }
 
-TEST_P(NetDeadlock, ClientThatWritesEverythingBeforeReading) {
+void client_that_writes_everything_before_reading(std::size_t shards, Placement placement) {
     // The classic TCP deadlock: a client writes a large burst before it
     // reads anything, so its reports pile up against a closed 4 KB window
     // while it is still writing. If the I/O thread waited for that client
@@ -167,7 +194,7 @@ TEST_P(NetDeadlock, ClientThatWritesEverythingBeforeReading) {
     constexpr std::uint64_t kBurst = 200'000;  // ~4.8 MB of reports
 
     ServerConfig config;
-    config.shards = shards();
+    config.shards = shards;
     config.book = BookConfig{0, 1000, 64};
     config.max_sessions = 4;
     config.publisher.send_buffer_bytes = std::size_t{8} << 20;
@@ -175,10 +202,11 @@ TEST_P(NetDeadlock, ClientThatWritesEverythingBeforeReading) {
     server.start();
     server.go();
 
-    TestClient writer(server.port(), 4096);
-    TestClient other(server.port());
-    ASSERT_TRUE(try_logon(writer).has_value());
-    ASSERT_TRUE(try_logon(other).has_value());
+    const std::unique_ptr<TestClient> writer_client = connect(server, placement, 0, 4096);
+    const std::unique_ptr<TestClient> other_client = connect(server, placement, 1);
+    ASSERT_TRUE(writer_client && other_client);
+    TestClient& writer = *writer_client;
+    TestClient& other = *other_client;
 
     std::vector<Cancel> cancels(kBurst);
     for (std::uint64_t i = 0; i < kBurst; ++i) {
@@ -241,6 +269,25 @@ TEST_P(NetDeadlock, ClientThatWritesEverythingBeforeReading) {
     EXPECT_EQ(stats.slow_consumer_drops, 0U);
     EXPECT_GT(stats.would_block, 0U) << "the writer's window never closed";
     EXPECT_GT(stats.writable_wakeups, 0U);
+}
+
+class NetDeadlock : public ShardedServerTest {};
+INSTANTIATE_TEST_SUITE_P(Shards, NetDeadlock, kShardCounts, shard_count_name);
+
+TEST_P(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
+    full_rings_both_ways(shards(), Placement::Anywhere);
+}
+
+TEST_P(NetDeadlock, ClientThatWritesEverythingBeforeReading) {
+    client_that_writes_everything_before_reading(shards(), Placement::Anywhere);
+}
+
+TEST(NetDeadlockTwoShards, FullRingsInBothShardsWithMakersAndTakersApart) {
+    full_rings_both_ways(2, Placement::Apart);
+}
+
+TEST(NetDeadlockTwoShards, WriterOnOneShardWhileTheOtherShardIsServed) {
+    client_that_writes_everything_before_reading(2, Placement::Apart);
 }
 
 }  // namespace

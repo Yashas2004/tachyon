@@ -50,6 +50,7 @@
 #include "tachyon/pipeline.hpp"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -116,6 +117,14 @@ public:
     // The shard that owns a connection number (a LogonAck's session id).
     [[nodiscard]] std::size_t shard_of_number(std::uint16_t number) const noexcept {
         return routing_.shard_of(internal_order_id(number, 0));
+    }
+
+    // Whether a connection number can be handed out again (its session
+    // closed and none of its orders rest). From any thread: an acquire load
+    // of the owning shard's flag (shared_state.hpp).
+    [[nodiscard]] bool number_available(std::uint16_t number) const noexcept {
+        return shards_[shard_of_number(number)]->shared.number_available(number).load(
+            std::memory_order_acquire);
     }
 
     // Starts and pins the threads; they wait for go(). False if a pin failed.

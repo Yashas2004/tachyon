@@ -27,6 +27,7 @@ add_executable(tachyon_tests
     net_integration_test.cpp
     net_publisher_test.cpp
     net_server_test.cpp
+    net_shard_test.cpp
     net_protocol_test.cpp
     order_book_fuzz_test.cpp
     order_book_test.cpp
