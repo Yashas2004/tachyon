@@ -3,21 +3,26 @@
 `tachyon_server` puts the matching pipeline ([pipeline.md](pipeline.md)) behind TCP. Clients connect, log on, send orders in the binary protocol ([protocol.md](protocol.md)) and receive execution reports.
 
 ```
-clients --TCP--> I/O thread ---Command ring (512)---> book thread
-                 TcpGateway: read, decode               | matching
-clients <--TCP-- ReportPublisher: encode, send <--Outbound ring (16K)
+clients --TCP--> I/O shard 0 ---Command ring 0 (512)---> book thread
+clients --TCP--> I/O shard 1 ---Command ring 1 (512)--->   | matching
+                 TcpGateway: read, decode                   | (round-robin
+clients <--TCP-- ReportPublisher: encode, send <--Outbound ring s (16K)
+                                                 (to the owner's shard)
 ```
 
-Two threads since Phase 7: one I/O thread owns every socket and runs both
-the gateway (the read half) and the publisher (the write half) in one loop
-(`net/include/tachyon/net/io_loop.hpp`); the book thread matches. Phase 5
+N + 1 threads since Phase 7b: N I/O threads ("shards", `--shards`, a power of two up to 8). Each owns its own sessions' sockets and runs, in one loop, both
+the gateway (the read half) and the publisher (the write half)
+(`net/include/tachyon/net/io_loop.hpp`). The book thread matches. Phase 5
 ran the gateway and the publisher on threads of their own, which made both
-call into every socket's TCP lock; [optimizations.md](optimizations.md#fix-b-one-io-thread-owns-every-socket)
-has the reasons for the change and its before/after measurements.
+call into every socket's TCP lock. Phase 7 put every socket on one I/O
+thread ([optimizations.md](optimizations.md#fix-b-one-io-thread-owns-every-socket)), which then spent most of its time in the kernel with many connections. Phase 7b splits the sessions across N such threads; see
+[Sharded I/O](#sharded-io-phase-7b). With one shard the server is the
+Phase 7 server.
 
 Everything network-related lives in `net/` (library `tachyon::net`). The engine library does not depend on it, and nothing under `include/tachyon/` includes a net header.
 
-**Summary** (Phase 5, three-thread server; for the two-thread server, see
+**Summary** (Phase 5, three-thread server; for the one-I/O-thread server of
+Phase 7 and the sharded server of Phase 7b, see
 [optimizations.md](optimizations.md))
 - **Latency, one connection, loopback:** order-to-ack median is **3.8 µs at 100K orders/s**, then steps to ~15–25 µs from ~250K/s up to 1M/s. Measured in-process in the same session, Phase 4's pipeline does the matching part in ~0.3 µs; the rest is four syscalls and two trips through the kernel's TCP stack.
 - **Tails:** p99 is 100–650 µs and p99.9 is 1.6–3.7 ms at every rate that is sustained.
@@ -32,13 +37,15 @@ Everything network-related lives in `net/` (library `tachyon::net`). The engine 
 
 | Thread | Owns | Does |
 |---|---|---|
-| I/O (`tachyon-io`) | the listening socket, epoll, and every session's fd. Read half (`TcpGateway`): receive buffer, frame assembler, expected inbound seq, slot state. Write half (`ReportPublisher`): send buffer, outbound seq, the connection number → slot routing table, the resting-order shadow | accept, read, decode, validate, backpressure; encode reports, write them, close sockets, release slots and numbers |
-| book (`tachyon-book`) | the order book | matching, unchanged from Phase 4 |
+| I/O shard *s* (`tachyon-io0`, `-io1`, …; `tachyon-io` with one shard) | its own listening socket, epoll, and its sessions' fds. Read half (`TcpGateway`): receive buffers, frame assemblers, expected inbound seqs, slot state, its range of connection numbers. Write half (`ReportPublisher`): send buffers, outbound seqs, the connection number → slot routing table, the shadow of its sessions' resting orders | accept, read, decode, validate, backpressure; encode reports, write them, close sockets, release slots and numbers |
+| book (`tachyon-book`) | the order book | matching, unchanged from Phase 4; round-robin over the command rings; each event to its owner's event ring |
 
-The two threads share only the two rings. Inside the I/O thread, the two
-halves still talk in-band through the book: SessionOpen, SessionClose and
-the gateway's rejects travel as `Passthrough` commands, so they reach the
-publisher half in order with the book's events.
+The threads share only the rings: one command ring and one event ring per
+shard. No two shards share a socket, a session or a connection number.
+Inside an I/O thread, the two halves still talk in-band through the book:
+SessionOpen, SessionClose and the gateway's rejects travel as
+`Passthrough` commands and come back on the same shard's event ring, so
+they reach the publisher half in order with the book's events.
 
 | State | Written by | Read by |
 |---|---|---|
@@ -56,11 +63,14 @@ publisher half in order with the book's events.
 - Phase 5 prevented that with an ordering rule: only the publisher closed an
   open session's fd, and only after SessionClose, which the gateway sent
   after its own last use.
-- Now one thread does every `accept`, `recv`, `send` and `close`, so no other
-  thread can hold an fd number while it is closed and reused. The ordering
-  rule still holds (the fd is closed at SessionClose, so the reports queued
-  ahead of it are flushed first), but it is no longer what keeps the fd
-  safe.
+- Now one thread does every `accept`, `recv`, `send` and `close` of a
+  session, so no other thread can hold its fd number while it is closed and
+  reused. With several shards, fd numbers are still process-wide, so shard
+  1's `accept` may return a number shard 0 just closed. That is safe: a
+  shard uses an fd only between its own `accept` and its own `close`, and
+  keeps no copy after. The ordering rule still holds (the fd is closed at
+  SessionClose, so the reports queued ahead of it are flushed first), but it
+  is no longer what keeps the fd safe.
 - A session whose read side has closed stays registered with epoll until
   SessionClose (its slot is `Releasing`), so EPOLLOUT can still drain its
   last reports. `close()` removes the registration; no fd is ever `dup`ed,
@@ -106,16 +116,18 @@ One iteration, in which no step ever waits:
 
 ## Deadlock freedom
 
-The I/O thread produces into the command ring and consumes the event ring;
-the book does the reverse. Each ring is bounded, so this is a cycle, and it
-would deadlock if both threads could wait at once: the book for room in the
-event ring while the I/O thread waits for room in the command ring.
+Each I/O thread produces into its command ring and consumes its event
+ring; the book does the reverse for every shard. Each ring is bounded, so
+each shard is a cycle, and it would deadlock if both threads could wait at
+once: the book for room in an event ring while that ring's I/O thread waits
+for room in its command ring.
 
-The waits-for edges:
-- **The book** waits in exactly one place: `RingSink`, for room in a full
-  event ring. An empty command ring is not a wait on anyone: the book polls
-  it and holds nothing while it does.
-- **The I/O thread** waits on nothing:
+The waits-for edges, for any number of shards:
+- **The book** waits in exactly one place: the sink (`RingSink`, or
+  `ShardedSink` per shard), for room in a full event ring. An empty command
+  ring is not a wait on anyone: the book polls each ring in turn and holds
+  nothing while it does.
+- **Each I/O thread** waits on nothing:
   - a full command ring: the command is held, and the loop goes back to
     draining events;
   - every socket call is non-blocking: `epoll_wait` with timeout 0,
@@ -125,9 +137,27 @@ The waits-for edges:
     when that buffer is full;
   - each iteration does bounded work and starts by draining events.
 
-The I/O thread has no outgoing edge, so there is no cycle. The book's one
-edge ends at a thread that frees up to 256 slots of the event ring in every
-iteration, so the book's wait always ends.
+No I/O thread has an outgoing edge, so there is no cycle. The book's one
+edge, to the shard whose event ring is full, ends at a thread that frees up
+to 256 slots of that ring in every iteration, so the book's wait always
+ends. Shards never wait on each other: they share no ring and no lock.
+
+**The cost of sharing one book: cross-shard head-of-line blocking.**
+- While the book waits on shard *i*'s full event ring, it matches nothing,
+  for any shard: commands queue on every shard, and events already staged
+  for other shards wait too (they are committed after the popped batch).
+- How long is bounded, because shard *i*'s thread never waits on its
+  clients: a client that stops reading costs a buffered `send()`, then a
+  slow-consumer drop, never a wait. So the ring stays full only while
+  thread *i* is busy with CPU work, at most one iteration: 256 events
+  drained and a flush.
+- What it is not bounded against: the hypervisor descheduling thread *i*.
+  Then every shard stalls for as long as the gap (0.1–0.8 ms gaps are
+  routine on this host, [pipeline.md](pipeline.md)).
+- The mutation check shows the bound is real: with a publisher that retried
+  on EAGAIN instead of waiting for EPOLLOUT, a client that never read on
+  shard 0 also starved a client on shard 1
+  ([optimizations.md](optimizations.md#phase-7b-sharded-io)).
 
 Clients cannot close a cycle through TCP either. A client that writes a
 large burst before it reads anything, which deadlocks a naive server (the
@@ -155,6 +185,111 @@ see [Tests](#tests).
   - When a closed number's count reaches zero, the publisher stores `number_available[n] = true`.
   - The gateway allocates round-robin, skips unavailable numbers, and refuses a logon when none is free.
 - **Test:** `NetIntegration.NumberWithAnOrphanedOrderIsNotReusedUntilTheOrderIsGone` checks this with a 4-number space and an orphaned order.
+
+## Sharded I/O (Phase 7b)
+
+`ServerConfig::shards` (`--shards N`) sets the number of I/O threads: a
+power of two up to 8, **two by default**. `tachyon_server` without
+`--shards` runs one shard per I/O CPU given to `--cpus`, so `--cpus 2,4`
+is still one I/O thread. Each shard is a `SharedSessionState`, a
+`TcpGateway`, a `ReportPublisher` and an `IoLoop`, owning its sessions in
+both directions; `ShardedPipeline` (`include/tachyon/pipeline.hpp`) runs
+them around one book. The measurements and the choice of default are in
+[optimizations.md](optimizations.md#phase-7b-sharded-io).
+
+### Accept: one listener per shard, `SO_REUSEPORT`
+
+- Shard 0 binds the configured port; shards 1..N−1 bind the same port. All
+  of them set `SO_REUSEPORT`, so the kernel keeps them as one group and
+  picks a listener for each incoming connection. Each shard accepts from
+  its own listener, in its own epoll: no connection is ever handed from
+  one thread to another.
+- **How the kernel picks:** for TCP it hashes the connection's 4-tuple
+  (addresses and ports) and indexes the group with the hash. Nothing else
+  goes in: not how many sessions a shard has, not how busy its thread is.
+- **What that means:**
+  - The spread is random, not even. In the measurements, 64 connections
+    split from 29/35 to 31/33 over two shards; 8 split 4/4, 3/5 and 6/2.
+    Throughput is bounded by the busier shard: saturated, 4/4 ran at
+    ~10M/s and 6/2 at 4.5M/s.
+  - It is fixed for the connection's life. Nothing rebalances, so a shard
+    can stay hot while another idles.
+  - One connection, or one heavy client, is one shard: sharding does
+    nothing for a single session.
+  - If a listener closes, the connections still in its accept queue are
+    reset, unless `net.ipv4.tcp_migrate_req` is set. The server closes its
+    listeners only at shutdown.
+  - Any socket of the same user that sets `SO_REUSEPORT` can join the
+    group. With one shard the option is not set, so that cannot happen.
+- **Capacity:** each shard gets the full `max_sessions` slots. Splitting the
+  capacity would refuse connections on a full shard while another had room,
+  since nobody chooses the shard. Each shard also keeps a resting-order
+  shadow sized like the book, since its sessions may hold every resting
+  order. That costs N times the session buffers (~20 MiB per shard at the
+  defaults: 64 × (256 KiB send + 64 KiB receive)) and the shadows, all
+  allocated at startup.
+
+### Connection numbers: a range per shard, counts stay exact
+
+- Shard *s* hands out numbers in [*s*·K, (*s*+1)·K) only, K =
+  `connection_numbers` / N (a power of two). So the shard that owns an
+  order is a shift and a mask of its id: `(id >> (48 + log2 K)) & (N − 1)`,
+  with no table and no division.
+- Every rule of [the reuse section](#order-ids-and-connection-numbers)
+  holds per shard: a shard's publisher counts its own numbers' resting
+  orders and releases its own numbers.
+- **Why the counts stay exact.** Every event of a command carries the
+  command's own id in `order_id` (Accepted, the taker's side of a Fill,
+  Cancelled, Reduced, Rejected); a maker appears only as a Fill's
+  `maker_id`. So:
+  - the owner shard (the one that sent the command) gets every event of
+    it, with `kLastOfCommand` on the last, and decides "rests with quantity
+    left" exactly as one shard did;
+  - a Fill whose maker rests on another shard is also **copied** to the
+    maker's shard, without `kLastOfCommand`. That shard decrements the
+    maker's shadow, and releases the maker's number once a closed
+    session's last order leaves;
+  - a copy never lands inside one of the receiving shard's own commands,
+    because the book is sequential, so it cannot disturb that shard's
+    pending command;
+  - each publisher ignores numbers outside its range: the taker's shard
+    neither touches the maker's shadow nor counts the maker's report as
+    dropped.
+
+### Fan-in: round-robin with a batch cap
+
+- The book visits the command rings round-robin and pops at most 64
+  commands from a ring per visit (`ShardedBookStage`).
+- **The bound:** between two visits to ring *i*, the book applies at most
+  (N−1)·64 commands from the other rings. So a command at depth *d* in its
+  ring is applied within ⌈(*d*+1)/64⌉ visits, after at most
+  ⌈(*d*+1)/64⌉·(N−1)·64 commands from other shards.
+- **In time,** at ~25 ns per command: a quiet session's command (its ring
+  near empty) waits at most 64 foreign commands, ~1.6 µs, with two shards.
+  A command at the 384-deep high-water mark is applied within
+  ⌈385/64⌉ = 7 visits, so within 7·N·64 = 896 commands of all shards, ~22 µs
+  with two shards (alone, its 384 predecessors take ~10 µs).
+- Within a shard, fairness is the gateway's round-robin over ready
+  sessions, as before.
+
+### Fan-out: each event to its owner's ring
+
+- The sink keeps a 64-message stage per shard. Each event is staged for its
+  owner; a cross-shard maker fill is staged twice. After each popped batch
+  the sink commits once per shard with something staged (Fix A's rule, per
+  shard).
+- Passthroughs (SessionOpen, SessionClose, gateway rejects) go back to the
+  ring they came from.
+
+### Ordering
+
+- **Per session: book order, as before.** A session's events all go to its
+  shard's one ring in book order, and its shard reads that ring in order.
+  A maker's fill copies are ordered with that maker's own commands, because
+  they enter the same ring in book order.
+- **Across sessions:** the interleaving was already up to TCP arrival
+  order; now it also depends on the round-robin. Two sessions on different
+  shards that send at the same moment may be matched in either order.
 
 ## Flow control
 
@@ -320,6 +455,11 @@ Extra runs, 3 per rate, on one connection:
 
 ## Tests
 
+Every server-level test runs with one shard and with two (`TEST_P`, names
+ending in `/OneShard` and `/TwoShards`). The gateway, publisher and
+backpressure fixtures build the same shape from its parts
+(`tests/net_shards.hpp`).
+
 | What | Test |
 |---|---|
 | Codec round trips, header validation | `tests/net_protocol_test.cpp` |
@@ -329,8 +469,10 @@ Extra runs, 3 per rate, on one connection:
 | Server wiring, clean stop | `tests/net_server_test.cpp` |
 | Malformed frame isolation, number reuse with an orphaned order | `tests/net_integration_test.cpp` |
 | Slow consumer, backpressure without loss, a blocked reader resumed by EPOLLOUT | `tests/net_flow_control_test.cpp` |
-| Deadlock provocation with 16-slot rings: commands with more fills than the event ring holds and inbound backpressure off; a client that writes a 200K-request burst before reading, while another client must still be served (a watchdog fails a hang) | `tests/net_deadlock_test.cpp` |
+| Deadlock provocation with 16-slot rings: commands with more fills than the event ring holds and inbound backpressure off; a client that writes a 200K-request burst before reading, while another client must still be served (a watchdog fails a hang). Again with two shards and the clients forced onto different shards, so fills fill both event rings | `tests/net_deadlock_test.cpp` |
+| Cross-shard trading (each side's fills on its own connection, balanced quantities, an exact resting count on the maker's shard); an orphaned number returning when the other shard fills its last order; round trips on one shard during a flood on the other | `tests/net_shard_test.cpp` |
+| The sharded book stage against the single-threaded book with 1, 2 and 4 shards, default and 16-slot rings; per-ring fairness bound | `tests/pipeline_stress_test.cpp` `ShardedEquivalence*` (label `stress`), `tests/pipeline_test.cpp` `ShardedBookStageTest*` |
 | The two-thread pipeline against the single-threaded book, with tiny rings | `tests/pipeline_stress_test.cpp`, `DuplexEquivalence*` (label `stress`) |
 | Byte-exact equivalence with a single-threaded book; multi-session invariants | `tests/net_loopback_stress_test.cpp` (label `stress`) |
-| No allocation for a whole session | `tests/alloc_test.cpp` |
+| No allocation for whole sessions, one per shard at once | `tests/alloc_test.cpp` |
 | Server + load client end to end, every preset | `tools/server_smoke.sh` (CI) |

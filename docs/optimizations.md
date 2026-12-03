@@ -1,9 +1,12 @@
-# Optimizations: Phase 7
+# Optimizations: Phases 7 and 7b
 
 Phase 7 worked on bottlenecks 1–3 of [profiling.md](profiling.md#top-5-bottlenecks):
 
 - **Fix A** batches the book's event publication.
 - **Fix B** moves every socket onto one I/O thread.
+
+Phase 7b ([below](#phase-7b-sharded-io)) splits the sessions across N such
+I/O threads, which takes back Fix B's many-connection regression.
 
 Bottlenecks 4 and 5 are left as [future work](#future-work), with their evidence.
 
@@ -19,7 +22,7 @@ Bottlenecks 4 and 5 are left as [future work](#future-work), with their evidence
   - p50 rises from 40 µs to 270 µs at 400K/s, and from 65 µs to milliseconds at 500K/s.
   - Saturated throughput rises 14% (0.54M → 0.62M/s), but reports per `send()` stay at ~1.4–1.7.
   - On one connection, saturated throughput falls 20% (11.8M → 9.5M/s): the I/O thread now does the publisher's work as well as the gateway's.
-  - The fix that keeps both gains is to shard sessions across several I/O threads; see [Future work](#future-work).
+  - The fix that keeps both gains is to shard sessions across several I/O threads: done in [Phase 7b](#phase-7b-sharded-io).
 
 | Same-session medians, baseline = Phase 6 binaries (d336ab1) | Before | After | Change |
 |---|---:|---:|---:|
@@ -262,17 +265,215 @@ All the server, integration, flow-control, slow-consumer, number-reuse and loopb
 | The publisher's flush spins on EAGAIN | `ClientThatWritesEverythingBeforeReading` fails: no answer to the other client's request 696 |
 | `on_writable()` does nothing | the EPOLLOUT test's session is stranded and the test fails |
 
+## Phase 7b: sharded I/O
+
+Fix B put every socket on one I/O thread. With 64 connections each command
+costs about one `recv` and one `send` at ~1.7 µs of kernel time each, and
+that one thread paid for all of them: ~90% kernel time, and a p50 that
+became queueing delay from 400K/s. Phase 7b runs N I/O threads ("shards"),
+each owning both directions of its own sessions, around the one book. The
+design (accept with `SO_REUSEPORT`, connection-number ranges, round-robin
+fan-in with its fairness bound, fan-out to the owner, the N-shard deadlock
+argument and its head-of-line cost) is in
+[network.md](network.md#sharded-io-phase-7b). The default is **two shards**.
+
+**Summary**
+- **64 connections:** two shards keep p50 at **10.8 µs at 400K/s** (HEAD:
+  377 µs), **14.9 µs at 500K/s** (HEAD: 68 ms) and **38 µs at 600K/s**, a
+  rate HEAD cannot sustain. Saturated throughput rises **0.625 → 1.95M/s
+  (3.1×)** with two shards and **4.53M/s (7.3×)** with four.
+- **8 connections:** p50 at 400–600K/s falls from 20–39 µs to 8–16 µs;
+  saturated throughput rises 3.50 → 7.41M/s, with a range of 4.5–10.8M/s
+  that tracks how the kernel happened to split the 8 sessions.
+- **1 connection:** no change, by design (one session is one shard), and no
+  regression: p50 within 0.1 µs at every rate from 100K to 400K/s, and
+  saturated 9.33 → 9.50M/s over 15 interleaved pairs.
+- **Bottleneck 2 is parallelized, not fixed.** Reports per `send()` at
+  moderate load stay at ~1.3; there are as many syscalls as before, on more
+  cores. Under saturation each thread's own backlog batches more (2.06 →
+  3.95 reports per `send()` with two shards, 7.81 with four).
+
+| Same-session medians, baseline = HEAD before Phase 7b (9abbaea) | HEAD | 2 shards | 4 shards |
+|---|---:|---:|---:|
+| 64 connections, p50 at 400K/s | 377 µs | **10.8 µs** | 9.9 µs |
+| 64 connections, p50 at 600K/s | not sustained (339 ms) | **38 µs** | 21 µs |
+| 64 connections, saturated (M commands/s) | 0.625 | **1.95** | 4.53 |
+| 64 connections, saturated, reports per `send()` | 2.06 | 3.95 | 7.81 |
+| 64 connections, I/O kernel time per thread at 400K/s | 90% | 67–77% | 54–63% |
+| 8 connections, p50 at 600K/s | 38.7 µs | **16.2 µs** | 11.5 µs |
+| 8 connections, saturated (M commands/s) | 3.50 | **7.41** | 11.10 |
+| 1 connection, p50 at 300K/s | 3.44 µs | 3.44 µs | |
+| 1 connection, saturated (M commands/s, 15 pairs) | 9.33 | 9.50 | |
+| In-process pipeline, saturated (M commands/s) | 43.2 | 44.0 | |
+
+### Method
+
+As in Phase 7:
+- **Frozen binaries.** Before any code change, HEAD (`9abbaea`) was built
+  in `release` and `profile` and frozen: server, load client, pipeline
+  bench. After the last code commit the final binaries were frozen the same
+  way. The load client is byte-identical in both, and every run used the
+  baseline's.
+- **Interleaved:** each repetition runs HEAD, then the final server with 1,
+  2 and 4 shards, so drift cannot show up as a difference.
+- **CPUs:** the book on 4; I/O on 2 (HEAD, 1 shard), 2 and 6 (2 shards), or
+  2, 6, 8 and 12 (4 shards); load clients on 10 and 14. Even vCPUs are
+  distinct physical cores.
+- **Two client processes for 64 connections, for every server.** One
+  process tops out at ~0.6M commands/s unpaced, which would cap the sharded
+  servers and not HEAD. 8 and 1 connections use one process.
+- **Achieved rate checked:** at 600K/s on 64 connections, both clients of
+  the 2- and 4-shard servers sent exactly 300K/s with zero pacer lag; HEAD's
+  sent ~230K/s each, held back by TCP backpressure. HEAD's 500K and 600K/s
+  rows are therefore overload, not latency at that rate.
+- **Repetitions:** sweeps 5 per rate, 2 s each; saturation 5, 4M commands
+  (64 connections: 2 × 2M), plus a 15-pair rerun on one connection; per-thread
+  times 3 per cell, from `server_profile.sh` (`thread_times.sh`, no perf
+  attached), with the warmup sized to the client's stream generation and
+  runs whose client finished early repeated.
+
+### 64 connections: p50 in µs (p99), median of 5
+
+| Offered rate | HEAD | 1 shard | 2 shards | 4 shards |
+|---:|---:|---:|---:|---:|
+| 100K/s | 8.0 (158) | 4.4 (248) | 4.7 (159) | 5.6 (145) |
+| 200K/s | 8.5 (770) | 7.5 (134) | 5.1 (155) | 7.2 (61) |
+| 300K/s | 17.3 (1,581) | 16.2 (950) | 9.1 (159) | 8.7 (352) |
+| 400K/s | 377 (6,324) | 442 (7,176) | **10.8** (189) | 9.9 (246) |
+| 500K/s | 68,000 (overload) | 75,000 (overload) | **14.9** (336) | 13.6 (199) |
+| 600K/s | 339,000 (overload) | 414,000 (overload) | **38.0** (1,036) | 21.3 (266) |
+| Frames per `recv` at 600K/s | 405 | 452 | 1.22 | 1.16 |
+
+- HEAD's 100K/s median is bimodal across runs (4.3–8.2 µs); the others are not.
+- With one shard the final server behaves like HEAD, as it should: it is
+  the same single I/O thread.
+- The sharded servers keep reads at ~1 frame per `recv` at 600K/s: no
+  command waits in a socket buffer. HEAD's I/O thread falls behind from
+  ~400K/s and the median becomes queueing in the sockets.
+
+### 8 connections: p50 in µs, median of 5
+
+| Offered rate | HEAD | 1 shard | 2 shards | 4 shards |
+|---:|---:|---:|---:|---:|
+| 100K/s | 4.61 | 4.61 | 4.58 | 4.86 |
+| 200K/s | 4.74 | 4.70 | 4.77 | 5.21 |
+| 300K/s | 6.88 | 6.78 | 6.24 | 6.50 |
+| 400K/s | 20.0 | 20.1 | **7.7** | 7.7 |
+| 500K/s | 31.5 | 31.7 | **13.3** | 9.7 |
+| 600K/s | 38.7 | 37.6 | **16.2** | 11.5 |
+
+### Saturation (unpaced; M commands/s, median of 5 [range])
+
+| Connections | HEAD | 1 shard | 2 shards | 4 shards | Reports per `send()`, HEAD → 2 → 4 shards |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 0.625 [0.615–0.642] | 0.667 | **1.951** [1.664–2.057] | 4.534 [3.54–5.96] | 2.06 → 3.95 → 7.81 |
+| 8 | 3.50 [3.38–3.61] | 3.49 | **7.41** [4.47–10.85] | 11.10 [9.29–13.96] | 11.6 → 25.3 → 32.1 |
+| 1 | 9.40 [9.11–9.76] | 9.73 | 9.27 [7.90–9.39] | 8.74 [7.25–9.28] | 86.5 → 86.5 → 86.8 |
+| 1, rerun with 15 pairs | 9.33 | 9.38 | **9.50** (+1.3% paired, ahead in 12 of 15) | | |
+
+- **The 8-connection range is the kernel's hash.** In the per-thread runs,
+  a 4/4 split of the 8 sessions gave ~10M/s, 3/5 gave 7.1–8.0M/s and 6/2
+  gave 4.5M/s: throughput is bounded by the busier shard. Nothing can move a
+  session once the kernel has placed it ([network.md](network.md#accept-one-listener-per-shard-so_reuseport)).
+- **One connection:** the 5-rep medians put 2 shards 1.4% below HEAD with a
+  low outlier, so the cell was rerun with 15 interleaved pairs, which put it
+  1.3% above. One connection uses one shard; the book's extra visit to an
+  empty command ring per round does not show. Four shards' 8.74M/s (5 reps,
+  ranges overlapping) was not investigated further; four is not the default.
+
+### Per-thread CPU time (3 runs; kernel % of each I/O thread, range)
+
+| Load | HEAD | 2 shards | 4 shards |
+|---|---:|---:|---:|
+| 64 connections, 400K/s | 89–90% | 67–77% | 54–63% |
+| 64 connections, 600K/s | 89–94% (sustains ~0.45M/s) | 79–90% (0.60M/s) | 57–82% (0.60M/s) |
+| 64 connections, saturated | 86–90% (0.62M/s) | 82–88% (1.84M/s) | 63–90% (3.91M/s) |
+| 8 connections, saturated | 68–70% (3.41M/s) | 40–62% (4.5–8.0M/s) | 38–56% (9.2–11.3M/s) |
+| 1 connection, 300K/s | 66–71% | 77–83% with the session; 33–35% without | |
+| 1 connection, saturated | 32–35% | 33–38% | |
+
+- **Read kernel % with care.** Every I/O thread busy-polls, so it is 100%
+  busy whatever its load: an idle shard, with no sessions at all, still
+  shows ~35% kernel and ~70% user, from `epoll_wait` calls with timeout 0.
+  The share of kernel time falls with load spread over more threads, but
+  the clearer signal is queueing: frames per `recv` (1.2 against 405 at
+  600K/s) and the p50s above.
+- **Voluntary context switches:** 0 on every I/O thread in every run, as in
+  Phase 7; the book thread is ~100% user throughout.
+
+### The core pipeline did not move
+
+`Throughput/Pipeline` (in-process, saturated; 10 repetitions, two passes):
+HEAD 42.3 / 44.1M commands/s, final 44.1 / 43.9M/s. The sharded stage is
+new code beside `BookStage`, which the in-process pipeline still uses.
+
+### What did not improve, and why
+
+- **Reports per `send()` at moderate load: still ~1.3.** Sharding spreads
+  the syscalls over more cores; it does not remove any. A flush deadline
+  would ([future work](#flush-deadline-bottleneck-2)).
+- **One connection.** One session is one shard, by construction.
+- **Uneven splits.** The kernel's 4-tuple hash places sessions with no
+  regard for load, and nothing rebalances them. With few connections the
+  split is often lopsided (6/2 of 8 halved the 2-shard throughput).
+- **The cost of a shard.** Each I/O thread is a busy-polling core, idle or
+  not, plus ~20 MiB of session buffers and a resting-order shadow. Four
+  shards beat two at 64 connections (4.53 against 1.95M/s saturated), but
+  cost two more cores; the default stays at two.
+- **Cross-shard head-of-line blocking** is new: while one shard's event
+  ring is full, the book stalls for all of them. It is bounded by one I/O
+  iteration because no I/O thread ever waits on a client, and unbounded
+  against the hypervisor descheduling a thread ([network.md](network.md#deadlock-freedom)).
+
+### Tests and mutation checks
+
+**Tests** (details in [network.md](network.md#tests)):
+- The sharded book stage against the single-threaded book with 1, 2 and 4
+  shards, default and 16-slot rings, including 100-maker sweeps across
+  shards; a core fairness test of the per-ring bound.
+- Every server-level test, run with one shard and two.
+- With clients placed on chosen shards: cross-shard trading with exact
+  resting counts; number reuse across shards; round trips on one shard
+  during a flood on the other (release: p99 80–470 µs); the deadlock tests
+  with makers and takers apart.
+- `alloc_test`: no allocation with one session per shard running at once.
+
+**Mutation checks, each run by hand, then reverted:**
+
+| Mutation | Result |
+|---|---|
+| The sink does not copy maker fills to the maker's shard | the sharded equivalence test fails; all three cross-shard server tests fail |
+| The book drains a ring until it is empty instead of round-robin | the core fairness test fails. The server-level flood/trickle test **still passes** (trickle p99 58–93 µs): in the server the book is never the bottleneck, so a flooded ring keeps emptying. |
+| The in-memory I/O stage waits for room in the command ring | the 16-slot two-shard equivalence case hangs |
+| `IoLoop` waits for room in the command ring | the two-shard deadlock test's watchdog aborts at 60 s |
+| The publisher's flush retries on EAGAIN | the client on the **other** shard gets no answer: the stuck thread stops draining its event ring and the book stalls for every shard |
+| The gateway ignores its number range | the ranged gateway test fails |
+
+### A flaky clock test, fixed on the way
+
+`TscClockTest.TracksSteadyClockWithinPointOnePercent` failed once in a
+Phase 7 gate. The cause was not preemption between paired reads, as first
+assumed: `steady_clock` (`CLOCK_MONOTONIC`) is slewed by the host's time
+sync through `adjtimex` ticks, measured at ~2.8% slower than
+`CLOCK_MONOTONIC_RAW` here, with its rate stepping by up to ~1.8% between
+50 ms windows, while the TSC tracks `CLOCK_MONOTONIC_RAW` to within 3e-5.
+The test now checks the TSC's rate against `CLOCK_MONOTONIC_RAW` to 1e-4,
+and against `steady_clock` only within the kernel's ±10% tick bound
+(commit `51fd065`). `TscClock` still calibrates against `steady_clock`;
+calibrating against `CLOCK_MONOTONIC_RAW` would remove the slew from its
+conversions, and is not done.
+
 ## Future work
 
-### Shard sessions across I/O threads (bottleneck 2, and Fix B's regression)
+### Flush deadline (bottleneck 2)
 
-- **The idea:** N I/O threads, each owning both directions of its own sessions. That keeps Fix B's guarantee that no socket is used from two threads, and restores the parallelism the three-thread server had.
-- **Evidence:**
-  - the I/O thread is ~90% in the kernel at 500K/s on 64 connections, at ~1.7 µs per syscall;
-  - the 64-connection p50 at 400K/s rose from 40 to 270 µs;
-  - one-connection saturation fell 20% when the publisher's work joined the gateway's.
-- **What it needs:** one command ring per I/O thread into the book, or an MPSC ring; the book publishing events to the ring of the thread that owns each session; and a deadlock argument that extends to N cycles.
-- **To pair with it:** a flush deadline (flush a session when its buffer passes a size or its oldest report passes an age), to raise reports per `send()` under load. Sweep the deadline, because it trades latency at moderate load.
+- **Evidence:** with 64 connections, reports per `send()` stay at ~1.3 at
+  every paced rate, before and after sharding; each costs ~1.7 µs of kernel
+  time. Sharding put those calls on more cores; it did not make fewer.
+- **The idea:** flush a session when its buffer passes a size or its oldest
+  report passes an age, instead of after every loop iteration.
+- **Risk:** it trades latency at moderate load for fewer syscalls; sweep the
+  deadline.
 
 ### 4. Kernel bypass or a shared-memory transport (not attempted)
 

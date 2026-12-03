@@ -4,12 +4,12 @@ Phase 6 measured, profiled and ranked the engine's bottlenecks; nothing was opti
 
 **Summary: the ranked bottlenecks** (details in [Top 5 bottlenecks](#top-5-bottlenecks))
 
-**Status after Phase 7** ([optimizations.md](optimizations.md), same-session before/after):
+**Status after Phases 7 and 7b** ([optimizations.md](optimizations.md), same-session before/after):
 
 | # | Bottleneck | Status |
 |---|---|---|
 | 1 | Socket lock contention | **Fixed.** One I/O thread owns every socket: 0 voluntary context switches, no `__lock_sock`; one-connection p50 at 300K/s 20.1 → 3.4 µs. |
-| 2 | Publisher syscall-bound with many sessions | **Remaining, and worse at moderate load.** Reports per `send()` on 64 connections stay at ~1.4–1.7; with recv and send on one thread, p50 at 400K/s rose 40 → 270 µs, though saturation rose 0.54 → 0.62M/s. Next step: shard sessions across I/O threads. |
+| 2 | Publisher syscall-bound with many sessions | **Parallelized, not removed (Phase 7b).** Two I/O shards by default: on 64 connections p50 at 400K/s is 10.8 µs (Phase 7: 377 µs in the same session) and 600K/s is sustained at 38 µs; saturated 0.62 → 1.95M/s (4.53M/s with four shards). Reports per `send()` at moderate load are still ~1.3: the same syscalls, on more cores. Next step: a flush deadline. |
 | 3 | Event-ring coherence stall | **Fixed.** One `tail_` commit per popped command batch: saturated pipeline 12.6 → 43.6M/s. |
 | 4 | Loopback TCP round-trip floor | **Remaining** (out of scope). The one-connection p50 now sits at this floor. |
 | 5 | Order id map | **Remaining** (out of scope). Now relevant: the book thread is bound by matching. |
@@ -104,6 +104,8 @@ tools/profile/server_profile.sh NAME --connections N --rate R --flame --switches
 tools/profile/sweep.sh [--connections N] [--clients K] RATE...
 # unpaced saturation per connection count (added in Phase 7)
 tools/profile/saturate.sh [--reps N] CONNECTIONS...
+# all three (Phase 7b): --shards N --cpus IO0,...,BOOK for a sharded server,
+# --clients K for K load client processes (needed past ~0.6M/s on 64 connections)
 ```
 
 Each committed SVG has its exact regeneration command in [profiles/README.md](profiles/README.md). New diagnostics used below:
@@ -395,7 +397,9 @@ Ranked by the end-to-end gain fixing each would bring, estimated from the measur
 
 ### 2. The publisher is syscall-bound with many sessions
 
-> **Phase 7: remaining.** Flushing once per I/O loop iteration did not raise reports per `send()` with 64 sessions (1.43 → 1.64 saturated, ~1.4 paced), and the sends now share a thread with the reads, so moderate-load latency got worse ([optimizations.md](optimizations.md#many-connections-64-connections-one-client-process)). The fix is now sharding sessions across I/O threads, plus a flush deadline.
+> **Phase 7: remaining.** Flushing once per I/O loop iteration did not raise reports per `send()` with 64 sessions (1.43 → 1.64 saturated, ~1.4 paced), and the sends now share a thread with the reads, so moderate-load latency got worse ([optimizations.md](optimizations.md#many-connections-64-connections-one-client-process)).
+>
+> **Phase 7b: parallelized.** Sessions are sharded across I/O threads, two by default ([optimizations.md](optimizations.md#phase-7b-sharded-io)). On 64 connections the p50 at 400K/s fell from 377 to 10.8 µs and saturated throughput tripled, but each command still costs about one `recv` and one `send` (~1.3 reports per `send()` when paced). Fewer syscalls per report still needs a flush deadline.
 
 - **Evidence:**
   - From (b): 1.56 reports per `send`, ~1.76 µs of kernel time per `send`, so ~1.13 µs of kernel per report against 0.17 µs of our code.
