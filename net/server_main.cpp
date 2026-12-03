@@ -8,10 +8,11 @@
 // over every shard (the lines the profiling scripts parse), then one line
 // per shard.
 //
-// --shards sets the number of I/O threads (a power of two, at most 8).
-// --sessions is per shard. --pin picks N + 1 CPUs on distinct physical
-// cores; --cpus names them (each I/O thread's, then the book's). Unpinned
-// by default.
+// --shards sets the number of I/O threads (a power of two, at most 8):
+// by default one less than the CPUs --cpus names, so --cpus 2,4 still
+// means one I/O thread and the book, and otherwise 2. --sessions is per
+// shard. --pin picks N + 1 CPUs on distinct physical cores; --cpus names
+// them (each I/O thread's, then the book's). Unpinned by default.
 
 #include "tachyon/cpu.hpp"
 #include "tachyon/net/server.hpp"
@@ -118,6 +119,7 @@ bool parse_cpus(const char* text, std::vector<int>& out) {
 int main(int argc, char** argv) {
     tachyon::net::ServerConfig config;
     bool pin = false;
+    bool shards_given = false;
     std::vector<int> cpus;
     for (int i = 1; i < argc; ++i) {
         const bool has_value = i + 1 < argc;
@@ -131,6 +133,7 @@ int main(int argc, char** argv) {
             config.book.max_orders = std::strtoull(argv[++i], nullptr, 0);
         } else if (std::strcmp(argv[i], "--shards") == 0 && has_value) {
             config.shards = std::strtoull(argv[++i], nullptr, 0);
+            shards_given = true;
         } else if (std::strcmp(argv[i], "--pin") == 0) {
             pin = true;
         } else if (std::strcmp(argv[i], "--cpus") == 0 && has_value) {
@@ -140,6 +143,9 @@ int main(int argc, char** argv) {
         } else {
             return usage(argv[0]);
         }
+    }
+    if (!shards_given && cpus.size() >= 2) {
+        config.shards = cpus.size() - 1;  // each I/O CPU named is a shard
     }
     if (config.shards == 0 || config.shards > tachyon::kMaxShards) {
         return usage(argv[0]);

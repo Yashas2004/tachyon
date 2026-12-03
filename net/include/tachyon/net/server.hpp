@@ -73,8 +73,12 @@ struct ServerConfig {
     // keep the default. With more than one shard it must be a power of two
     // of at least `shards`.
     std::uint32_t connection_numbers = kMaxConnectionNumbers;
-    // I/O threads: a power of two, 1 to kMaxShards.
-    std::size_t shards = 1;
+    // I/O threads: a power of two, 1 to kMaxShards. Two by default: at 64
+    // connections they sustain 600K commands/s at a p50 of ~38 us where one
+    // thread queues for hundreds of ms, and triple saturated throughput,
+    // while one connection runs as fast as on one thread
+    // (docs/optimizations.md, Phase 7b). One shard is the Phase 7 server.
+    std::size_t shards = 2;
     // Logical CPU for each I/O thread and for the book, or -1 for unpinned.
     std::array<int, kMaxShards> io_cpus = {-1, -1, -1, -1, -1, -1, -1, -1};
     int book_cpu = -1;
