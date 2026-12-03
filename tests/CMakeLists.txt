@@ -20,6 +20,7 @@ add_executable(tachyon_tests
     cpu_test.cpp
     flowgen_test.cpp
     latency_histogram_test.cpp
+    net_deadlock_test.cpp
     net_flow_control_test.cpp
     net_framing_fuzz_test.cpp
     net_gateway_test.cpp
