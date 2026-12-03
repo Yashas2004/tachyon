@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <vector>
 
 namespace tachyon::net::test {
@@ -62,6 +63,20 @@ TEST(ServerTest, ClientsTradeAndTheServerStopsCleanly) {
     // 2 LogonAcks, 2 Accepted, 2 Fills.
     EXPECT_EQ(server.publisher_stats().reports, 6U);
     EXPECT_EQ(server.publisher_stats().slow_consumer_drops, 0U);
+
+    // Read diagnostics: every byte sent was received, and each recv() that
+    // returned data is in exactly one size bucket. (Some recv() calls may
+    // have seen the clients' EOF, which is neither data nor empty.)
+    const GatewayStats& g = server.gateway_stats();
+    EXPECT_EQ(g.recv_bytes, 2 * sizeof(Logon) + sizeof(NewLimit) + sizeof(NewMarket));
+    std::uint64_t sized = 0;
+    for (const std::uint64_t calls : g.recv_size_log2) {
+        sized += calls;
+    }
+    EXPECT_GE(sized, 1U);
+    EXPECT_LE(sized + g.recv_empty, g.recv_calls);
+    EXPECT_GE(g.epoll_ready, 2U) << "at least one readiness event per session";
+    EXPECT_GE(g.epoll_waits, 1U);
 }
 
 TEST(ServerTest, StopsWithSessionsStillOpen) {

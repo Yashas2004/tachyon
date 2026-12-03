@@ -40,6 +40,7 @@
 #include "tachyon/net/shared_state.hpp"
 #include "tachyon/pipeline.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -77,6 +78,20 @@ struct GatewayStats {
     std::uint64_t closed_protocol = 0;     // bad seq, message before Logon, ...
     std::uint64_t pauses = 0;              // high-water mark reached
     std::uint64_t paused_ns = 0;           // time spent not reading
+
+    // Diagnostics (docs/profiling.md): how the gateway's reads batch.
+    // Plain increments on the gateway thread, read after join.
+    std::uint64_t epoll_waits = 0;      // epoll_wait calls
+    std::uint64_t epoll_ready = 0;      // session readiness events returned
+    std::uint64_t recv_calls = 0;       // every recv() on a session
+    std::uint64_t recv_empty = 0;       // ... that returned EAGAIN
+    std::uint64_t recv_bytes = 0;
+    // recv() calls that returned data, by size: bucket i counts sizes in
+    // [2^i, 2^(i+1)), the last bucket everything from 2^(kRecvSizeBuckets-1).
+    // Frames are decoded lazily from the buffer, so frames per recv is
+    // frames / (recv_calls - recv_empty); the sizes show its spread.
+    static constexpr std::size_t kRecvSizeBuckets = 17;
+    std::array<std::uint64_t, kRecvSizeBuckets> recv_size_log2{};
 };
 
 class TcpGateway {

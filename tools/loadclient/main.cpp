@@ -33,7 +33,9 @@
 // counted before it logs out.
 //
 // --csv prints one line per run: connections, rate, commands, commands/s,
-// p50, p99, p99.9, max (us), ms blocked by EAGAIN, EAGAIN count, p99.99 (us).
+// p50, p99, p99.9, max (us), ms blocked by EAGAIN, EAGAIN count, p99.99 (us),
+// then the loop diagnostics: main-loop iterations, send() calls, recv()
+// calls, recv() calls that found nothing.
 //
 // Client-side backpressure: the time during which some connection had
 // bytes the kernel would not take (EAGAIN), i.e. the TCP window pushing
@@ -194,6 +196,11 @@ struct Counters {
     std::uint64_t eagain = 0;
     std::uint64_t blocked_ns = 0;
     std::uint64_t max_lag_ns = 0;  // furthest the sender fell behind schedule
+    // Diagnostics (docs/profiling.md): how the client's loop batches.
+    std::uint64_t loops = 0;        // iterations of run()'s main loop
+    std::uint64_t send_calls = 0;   // send() calls, including EAGAIN ones
+    std::uint64_t recv_calls = 0;   // recv() calls in receive(), incl. empty
+    std::uint64_t recv_empty = 0;   // ... that returned EAGAIN
 };
 
 class LoadClient {
@@ -238,6 +245,7 @@ public:
         bool any_queued = false;
         while (next < commands_.size() || any_queued || acked_ < new_orders_) {
             const std::uint64_t now = LatencyClock::now_ns();
+            ++counters_.loops;
             send_due(t0, now, next);
             bool any_blocked = false;
             any_queued = false;
@@ -295,11 +303,13 @@ public:
         const double throughput = static_cast<double>(commands_.size()) / seconds;
         const auto us = [](std::uint64_t ns) { return static_cast<double>(ns) / 1000.0; };
         if (csv) {
-            std::printf("%zu,%" PRIu64 ",%zu,%.0f,%.2f,%.2f,%.2f,%.2f,%.3f,%" PRIu64 ",%.2f\n",
+            std::printf("%zu,%" PRIu64 ",%zu,%.0f,%.2f,%.2f,%.2f,%.2f,%.3f,%" PRIu64
+                        ",%.2f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
                         options_.connections, options_.rate, commands_.size(), throughput,
                         us(latency_.p50()), us(latency_.p99()), us(latency_.p999()),
                         us(latency_.max()), static_cast<double>(counters_.blocked_ns) / 1e6,
-                        counters_.eagain, us(latency_.p9999()));
+                        counters_.eagain, us(latency_.p9999()), counters_.loops,
+                        counters_.send_calls, counters_.recv_calls, counters_.recv_empty);
             return;
         }
         std::printf("connections %zu, rate %s, %zu commands (%" PRIu64
@@ -326,6 +336,14 @@ public:
         std::printf("backpressure (client side): %.3f ms with unsent bytes, %" PRIu64
                     " EAGAIN\n",
                     static_cast<double>(counters_.blocked_ns) / 1e6, counters_.eagain);
+        const auto per_command = [&](std::uint64_t n) {
+            return static_cast<double>(n) / static_cast<double>(commands_.size());
+        };
+        std::printf("loop      %" PRIu64 " iterations, %" PRIu64 " send, %" PRIu64 " recv (%" PRIu64
+                    " empty); per command: %.2f iterations, %.2f send, %.2f recv\n",
+                    counters_.loops, counters_.send_calls, counters_.recv_calls,
+                    counters_.recv_empty, per_command(counters_.loops),
+                    per_command(counters_.send_calls), per_command(counters_.recv_calls));
         if (counters_.protocol_errors != 0) {
             std::printf("PROTOCOL ERRORS: %" PRIu64 "\n", counters_.protocol_errors);
         }
@@ -390,6 +408,7 @@ private:
         while (c.out_begin < c.out_end) {
             const ssize_t n = ::send(c.fd, c.out.data() + c.out_begin, c.out_end - c.out_begin,
                                      MSG_NOSIGNAL | MSG_DONTWAIT);
+            ++counters_.send_calls;
             if (n > 0) {
                 c.out_begin += static_cast<std::size_t>(n);
                 continue;
@@ -450,6 +469,10 @@ private:
             for (;;) {
                 const std::span<std::byte> room = c->assembler.writable();
                 const ssize_t n = recv(c->fd, room.data(), room.size(), MSG_DONTWAIT);
+                ++counters_.recv_calls;
+                if (n < 0 && errno == EAGAIN) {
+                    ++counters_.recv_empty;
+                }
                 if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                     c->eof = true;
                     ++eof_count_;

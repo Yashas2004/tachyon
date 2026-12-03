@@ -9,7 +9,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <stdexcept>
 #include <system_error>
@@ -177,6 +179,7 @@ void TcpGateway::poll_events() noexcept {
     // Timeout 0: the gateway owns its core and busy-polls, so a new byte is
     // seen within one loop iteration instead of after a wakeup.
     const int n = epoll_wait(epoll_fd_, events.data(), static_cast<int>(events.size()), 0);
+    ++stats_.epoll_waits;
     for (int i = 0; i < n; ++i) {
         const epoll_event& event = events[static_cast<std::size_t>(i)];
         if (event.data.u64 == kListenerTag) {
@@ -190,6 +193,7 @@ void TcpGateway::poll_events() noexcept {
             // says which.
             slot.readable = true;
             mark_ready(slot_index);
+            ++stats_.epoll_ready;
         }
     }
 }
@@ -310,11 +314,17 @@ bool TcpGateway::step(Command& out) noexcept {
         }
         const std::span<std::byte> room = slot.assembler.writable();
         const ssize_t n = recv(slot.fd, room.data(), room.size(), 0);
+        ++stats_.recv_calls;
         if (n > 0) {
-            slot.assembler.commit(static_cast<std::size_t>(n));
+            const auto size = static_cast<std::size_t>(n);
+            slot.assembler.commit(size);
+            stats_.recv_bytes += size;
+            const auto bucket = static_cast<std::size_t>(std::bit_width(size)) - 1;
+            ++stats_.recv_size_log2[std::min(bucket, GatewayStats::kRecvSizeBuckets - 1)];
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            ++stats_.recv_empty;
             slot.readable = false;  // drained: wait for the next edge
             continue;               // (the loop then leaves the ready list)
         }

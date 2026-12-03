@@ -46,6 +46,19 @@ void print_stats(const tachyon::net::Server& server) {
                 g.closed_logout, g.closed_eof, g.closed_malformed, g.closed_protocol);
     std::printf("          backpressure: %" PRIu64 " pauses, %.3f ms paused\n", g.pauses,
                 static_cast<double>(g.paused_ns) / 1e6);
+    const std::uint64_t data_recvs = g.recv_calls - g.recv_empty;
+    std::printf("          reads: %" PRIu64 " epoll_wait (%" PRIu64 " session events), %" PRIu64
+                " recv (%" PRIu64 " empty), %" PRIu64 " bytes, %.2f frames per data recv\n",
+                g.epoll_waits, g.epoll_ready, g.recv_calls, g.recv_empty, g.recv_bytes,
+                data_recvs == 0 ? 0.0
+                                : static_cast<double>(g.frames) / static_cast<double>(data_recvs));
+    std::printf("          recv sizes (bytes: calls):");
+    for (std::size_t i = 0; i < g.recv_size_log2.size(); ++i) {
+        if (g.recv_size_log2[i] != 0) {
+            std::printf(" %zu+: %" PRIu64, std::size_t{1} << i, g.recv_size_log2[i]);
+        }
+    }
+    std::printf("\n");
     std::printf("book      commands %" PRIu64 ", events %" PRIu64 ", cmd ring full spins %" PRIu64
                 "\n",
                 s.commands, s.events, s.cmd_ring_full_spins);
