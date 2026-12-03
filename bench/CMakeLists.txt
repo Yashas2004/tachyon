@@ -73,3 +73,13 @@ target_link_libraries(tachyon_clock_bench PRIVATE
     tachyon::bench_support
     benchmark::benchmark)
 tachyon_set_warnings(tachyon_clock_bench)
+
+# Loopback TCP floor: send() cost by size and round-trip time without the
+# server (see docs/profiling.md). Pins its own threads.
+add_executable(tachyon_loopback_bench
+    loopback_bench.cpp)
+target_link_libraries(tachyon_loopback_bench PRIVATE
+    tachyon::tachyon
+    tachyon::bench_support
+    benchmark::benchmark)
+tachyon_set_warnings(tachyon_loopback_bench)
