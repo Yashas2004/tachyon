@@ -10,6 +10,11 @@
 #   --freq HZ        sampling frequency (default 4999: odd, so it does not
 #                    lock step with periodic work)
 #   --user-only      sample user space only (:u)
+#   --event EV       sample on EV instead of the probed event; with
+#                    --period 1 and EV=context-switches, every switch is
+#                    recorded with the stack that went to sleep (works
+#                    without root, unlike the sched tracepoints)
+#   --period N       sample every N events instead of at --freq
 #   --out DIR        where to write (default build/profile/profiles)
 #
 # Writes DIR/NAME.data (perf record), NAME.folded (stacks, inline frames
@@ -45,6 +50,8 @@ shift
 threads=no
 freq=4999
 user_only=no
+event_override=""
+period=""
 out="${repo}/build/profile/profiles"
 pid=""
 duration=""
@@ -53,6 +60,8 @@ while [[ $# -gt 0 ]]; do
         --threads) threads=yes ;;
         --freq) freq="$2"; shift ;;
         --user-only) user_only=yes ;;
+        --event) event_override="$2"; shift ;;
+        --period) period="$2"; shift ;;
         --out) out="$2"; shift ;;
         --pid) pid="$2"; shift ;;
         --duration) duration="$2"; shift ;;
@@ -69,7 +78,7 @@ fi
 # shellcheck source=/dev/null
 source <(grep -E '^[a-z_]+=' "${caps}")
 
-event="${sample_event}"
+event="${event_override:-${sample_event}}"
 if [[ "${user_only}" == yes || "${kernel_samples}" != yes ]]; then
     event="${event}:u"
 fi
@@ -90,7 +99,13 @@ fi
 
 mkdir -p "${out}"
 data="${out}/${name}.data"
-record=("${perf}" record -q -e "${event}" -F "${freq}" --call-graph fp -o "${data}")
+rate=(-F "${freq}")
+rate_label="${freq} Hz"
+if [[ -n "${period}" ]]; then
+    rate=(-c "${period}")
+    rate_label="every ${period}"
+fi
+record=("${perf}" record -q -e "${event}" "${rate[@]}" --call-graph fp -o "${data}")
 if [[ -n "${pid}" ]]; then
     "${record[@]}" -p "${pid}" -- sleep "${duration:-10}"
 else
@@ -102,7 +117,7 @@ fi
 
 render() {  # folded-input svg title
     perl "${flamegraph_dir}/flamegraph.pl" --colors=java --hash --width 1600 \
-        --countname samples --title "$3" --subtitle "${event} @ ${freq} Hz, $(uname -r)" \
+        --countname samples --title "$3" --subtitle "${event}, ${rate_label}, $(uname -r)" \
         "$1" >"$2"
 }
 render "${out}/${name}.folded" "${out}/${name}.svg" "${name}"

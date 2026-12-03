@@ -15,6 +15,8 @@
 #   --duration S       seconds measured [3]
 #   --flame            record a flame graph of both processes (per thread)
 #   --stat             perf stat both processes (software counters on WSL2)
+#   --switches         record every context switch with the stack that went
+#                      to sleep, as NAME.switches.svg (+ per thread)
 #   --build DIR        build tree with the binaries [build/profile]
 #   --out DIR          output directory [build/profile/profiles]
 #
@@ -40,6 +42,7 @@ warmup=1
 duration=3
 flame=no
 stat=no
+switches=no
 build="${repo}/build/profile"
 out="${repo}/build/profile/profiles"
 while [[ $# -gt 0 ]]; do
@@ -53,6 +56,7 @@ while [[ $# -gt 0 ]]; do
         --duration) duration="$2"; shift ;;
         --flame) flame=yes ;;
         --stat) stat=yes ;;
+        --switches) switches=yes ;;
         --build) build="$2"; shift ;;
         --out) out="$2"; shift ;;
         *) echo "server_profile.sh: unknown option $1" >&2; exit 2 ;;
@@ -103,6 +107,12 @@ if [[ "${flame}" == yes ]]; then
         --pid "${server_pid},${client_pid}" --duration "${duration}" >/dev/null 2>&1 &
     measurers+=($!)
 fi
+if [[ "${switches}" == yes ]]; then
+    "${here}/flamegraph.sh" "${name}.switches" --threads --out "${out}" \
+        --event context-switches --period 1 \
+        --pid "${server_pid},${client_pid}" --duration "${duration}" >/dev/null 2>&1 &
+    measurers+=($!)
+fi
 if [[ "${stat}" == yes ]]; then
     "${here}/stat.sh" --pid "${server_pid},${client_pid}" --duration "${duration}" \
         >"${out}/${name}.stat.txt" 2>&1 &
@@ -129,4 +139,6 @@ grep -E 'frames|reads|recv sizes|publisher|book' "${out}/${name}.server.txt" || 
 cat "${out}/${name}.times.txt"
 [[ "${flame}" == yes ]] && echo "flame graph: ${out}/${name}.svg" && cat "${out}/${name}.breakdown.txt"
 [[ "${stat}" == yes ]] && cat "${out}/${name}.stat.txt"
+[[ "${switches}" == yes ]] && echo "context switches: ${out}/${name}.switches.svg" \
+    && cat "${out}/${name}.switches.breakdown.txt"
 exit 0

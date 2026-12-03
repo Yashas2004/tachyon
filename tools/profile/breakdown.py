@@ -6,8 +6,9 @@
 Input is stackcollapse_inline.py output ("thread;root;...;leaf count"),
 so the inlined order book code has frames of its own.
 
-Each sample goes to one component: the leaf-most frame that matches one of
-the specific rules below (in rule order, for a frame that matches several).
+Each sample goes to one component: a priority rule matching anywhere in
+the stack (waiting for a socket's lock), else the leaf-most frame that
+matches one of the specific rules below (in rule order, for a frame that matches several).
 Only if no frame in the stack matches a specific rule do the fallback rules
 apply (any kernel frame; a libc syscall wrapper; the benchmark harness).
 A sample matching nothing is "other", and the most common leaf frames of
@@ -23,6 +24,13 @@ import re
 import sys
 
 K = r"_\[k\]$"
+
+# Priority rules: a sample whose stack contains a match anywhere goes to
+# that component, whatever its leaf. Waiting for a TCP socket's lock (and
+# sleeping on it) is the cause of everything under it.
+PRIORITY = [
+    ("kernel: socket lock wait", r"^__lock_sock" + K),
+]
 
 # (component, regex). Specific rules: the leaf-most match wins.
 SPECIFIC = [
@@ -101,9 +109,12 @@ def strip_templates(name):
     return "".join(out)
 
 
-def classify(frames, specific, fallback):
+def classify(frames, priority, specific, fallback):
     """frames: root first. Returns the component, or None."""
     keys = [strip_templates(frame) for frame in frames]
+    for component, pattern in priority:
+        if any(pattern.search(key) for key in keys):
+            return component
     for rules in (specific, fallback):
         for key in reversed(keys):
             for component, pattern in rules:
@@ -121,6 +132,7 @@ def main():
     parser.add_argument("--markdown", action="store_true", help="print markdown tables")
     args = parser.parse_args()
 
+    priority = [(c, re.compile(p)) for c, p in PRIORITY]
     specific = [(c, re.compile(p)) for c, p in SPECIFIC]
     fallback = [(c, re.compile(p)) for c, p in FALLBACK]
     threads = re.compile(args.threads)
@@ -138,7 +150,7 @@ def main():
             if args.merge:
                 thread = "all threads"
             samples = int(count)
-            component = classify(frames[1:], specific, fallback)
+            component = classify(frames[1:], priority, specific, fallback)
             if component is None:
                 component = "other"
                 unmatched[thread][frames[-1]] += samples
