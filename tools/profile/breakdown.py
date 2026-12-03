@@ -40,7 +40,8 @@ SPECIFIC = [
     ("ring pop", r"try_pop"),
     ("ring (other)", r"SpscRing"),
     ("event sink",
-     r"RingSink|LocalCopySink|^on_event_\[i\]$|^(begin_command|end_command|end_of_stream|passthrough)_\[i\]$"),
+     r"RingSink|ShardedSink|LocalCopySink|^on_event_\[i\]$|"
+     r"^(begin_command|end_command|end_of_stream|passthrough)_\[i\]$"),
     ("book: order id map", r"OrderIdMap"),
     ("book: matching, levels, pool",
      r"OrderBook|OrderPool|PriceLevel|tachyon::apply|^apply_\[i\]$|"
@@ -56,8 +57,9 @@ SPECIFIC = [
     ("message handler", r"on_message|LatencyHandler|on_batch_end|on_idle|on_writable"),
     # The stage loops themselves: polling an empty ring, spinning on a
     # full one (only reached when nothing leafward matched). The server's
-    # I/O thread runs IoLoop::run; both pipelines' book threads run
-    # BookStage::run (Pipeline::run_book before Phase 7).
+    # I/O threads run IoLoop::run; its book thread runs
+    # ShardedBookStage::run (Phase 7b), DuplexPipeline's BookStage::run
+    # before it, Pipeline::run_book before Phase 7; the regex covers all.
     ("stage loop (polling, spinning)", r"run_(gateway|book|publisher)|IoLoop::run|BookStage::run"),
     ("kernel: net rx (loopback delivery)",
      r"^(net_rx_action|__netif_receive_skb\w*|process_backlog|ip_rcv\w*|ip_local_deliver\w*|"

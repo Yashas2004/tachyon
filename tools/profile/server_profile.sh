@@ -10,8 +10,14 @@
 #   --rate R           commands/s, 0 = unpaced (saturation) [100000]
 #   --count C          commands to send [rate x 6 s, or 4M unpaced]
 #   --cpus LIST        server CPUs, passed to its --cpus [2,4]: I/O and book
-#                      (servers before Phase 7: gateway, book, publisher)
-#   --client-cpu C     load client CPU [10]
+#                      (servers before Phase 7: gateway, book, publisher;
+#                      with --shards N: N I/O CPUs, then the book's)
+#   --shards N         server I/O shards, passed to its --shards only when
+#                      given (servers before Phase 7b have no such option)
+#   --clients K        load client processes, sharing the connections, the
+#                      rate and the commands evenly [1]
+#   --client-cpu C     load client CPU, for one process [10]
+#   --client-cpus LIST load client CPUs, one per process [10,14,12,8]
 #   --warmup S         seconds before measuring [1]
 #   --duration S       seconds measured [3]
 #   --flame            record a flame graph of both processes (per thread)
@@ -38,7 +44,9 @@ connections=1
 rate=100000
 count=""
 cpus=2,4
-client_cpu=10
+shards=""
+clients=1
+client_cpus=10,14,12,8
 warmup=1
 duration=3
 flame=no
@@ -52,7 +60,10 @@ while [[ $# -gt 0 ]]; do
         --rate) rate="$2"; shift ;;
         --count) count="$2"; shift ;;
         --cpus) cpus="$2"; shift ;;
-        --client-cpu) client_cpu="$2"; shift ;;
+        --shards) shards="$2"; shift ;;
+        --clients) clients="$2"; shift ;;
+        --client-cpu) client_cpus="$2"; shift ;;
+        --client-cpus) client_cpus="$2"; shift ;;
         --warmup) warmup="$2"; shift ;;
         --duration) duration="$2"; shift ;;
         --flame) flame=yes ;;
@@ -68,16 +79,21 @@ if [[ -z "${count}" ]]; then
     if [[ "${rate}" == 0 ]]; then count=4000000; else count=$((rate * 6)); fi
 fi
 mkdir -p "${out}"
+IFS=, read -r -a client_cpu <<<"${client_cpus}"
 
 server_pid=""
-client_pid=""
+client_pids=()
 cleanup() {
-    [[ -n "${client_pid}" ]] && kill "${client_pid}" 2>/dev/null || true
+    for pid in "${client_pids[@]}"; do
+        kill "${pid}" 2>/dev/null || true
+    done
     [[ -n "${server_pid}" ]] && kill -INT "${server_pid}" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-"${build}/net/tachyon_server" --port 0 --cpus "${cpus}" >"${out}/${name}.server.txt" 2>&1 &
+server_args=(--port 0 --cpus "${cpus}")
+[[ -n "${shards}" ]] && server_args+=(--shards "${shards}")
+"${build}/net/tachyon_server" "${server_args[@]}" >"${out}/${name}.server.txt" 2>&1 &
 server_pid=$!
 port=""
 for _ in $(seq 100); do
@@ -87,9 +103,22 @@ for _ in $(seq 100); do
 done
 [[ -n "${port}" ]] || { echo "server did not start" >&2; cat "${out}/${name}.server.txt" >&2; exit 1; }
 
-"${build}/tools/loadclient/tachyon_loadclient" --port "${port}" --connections "${connections}" \
-    --rate "${rate}" --count "${count}" --cpu "${client_cpu}" >"${out}/${name}.client.txt" 2>&1 &
-client_pid=$!
+# With several processes, client 0's output is NAME.client.txt and client
+# k's NAME.client.k.txt; thread times are client 0's.
+for k in $(seq 0 $((clients - 1))); do
+    suffix=""
+    [[ ${k} -gt 0 ]] && suffix=".${k}"
+    "${build}/tools/loadclient/tachyon_loadclient" --port "${port}" \
+        --connections $((connections / clients)) --rate $((rate / clients)) \
+        --count $((count / clients)) --seed $((k + 1)) --cpu "${client_cpu[k]}" \
+        >"${out}/${name}.client${suffix}.txt" 2>&1 &
+    client_pids+=($!)
+done
+client_pid="${client_pids[0]}"
+all_pids="${server_pid}"
+for pid in "${client_pids[@]}"; do
+    all_pids="${all_pids},${pid}"
+done
 
 sleep "${warmup}"
 measurers=()
@@ -105,17 +134,17 @@ measurers+=($!)
 measurers+=($!)
 if [[ "${flame}" == yes ]]; then
     "${here}/flamegraph.sh" "${name}" --threads --out "${out}" \
-        --pid "${server_pid},${client_pid}" --duration "${duration}" >/dev/null 2>&1 &
+        --pid "${all_pids}" --duration "${duration}" >/dev/null 2>&1 &
     measurers+=($!)
 fi
 if [[ "${switches}" == yes ]]; then
     "${here}/flamegraph.sh" "${name}.switches" --threads --out "${out}" \
         --event context-switches --period 1 \
-        --pid "${server_pid},${client_pid}" --duration "${duration}" >/dev/null 2>&1 &
+        --pid "${all_pids}" --duration "${duration}" >/dev/null 2>&1 &
     measurers+=($!)
 fi
 if [[ "${stat}" == yes ]]; then
-    "${here}/stat.sh" --pid "${server_pid},${client_pid}" --duration "${duration}" \
+    "${here}/stat.sh" --pid "${all_pids}" --duration "${duration}" \
         >"${out}/${name}.stat.txt" 2>&1 &
     measurers+=($!)
 fi
@@ -125,18 +154,24 @@ done
 cat "${out}/${name}.times.server" "${out}/${name}.times.client" >"${out}/${name}.times.txt"
 rm -f "${out}/${name}.times.server" "${out}/${name}.times.client"
 
-if ! kill -0 "${client_pid}" 2>/dev/null; then
-    echo "warning: the load client finished before the measurement did" >&2
-fi
-wait "${client_pid}" || echo "warning: load client exited with $?" >&2
-client_pid=""
+for pid in "${client_pids[@]}"; do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+        echo "warning: a load client finished before the measurement did" >&2
+    fi
+done
+for pid in "${client_pids[@]}"; do
+    wait "${pid}" || echo "warning: load client exited with $?" >&2
+done
+client_pids=()
 kill -INT "${server_pid}"
 wait "${server_pid}" || true
 server_pid=""
 
-echo "== ${name}: ${connections} connection(s), rate ${rate}, ${count} commands"
-tail -n +2 "${out}/${name}.client.txt" | grep -E 'sent|p50|loop|backpressure' || true
-grep -E 'frames|reads|recv sizes|publisher|book' "${out}/${name}.server.txt" || true
+echo "== ${name}: ${connections} connection(s) in ${clients} client(s), rate ${rate}, ${count} commands"
+for file in "${out}/${name}".client*.txt; do
+    tail -n +2 "${file}" | grep -E 'sent|p50|loop|backpressure' || true
+done
+grep -E 'frames|reads|recv sizes|publisher|book|^shard' "${out}/${name}.server.txt" || true
 cat "${out}/${name}.times.txt"
 [[ "${flame}" == yes ]] && echo "flame graph: ${out}/${name}.svg" && cat "${out}/${name}.breakdown.txt"
 [[ "${stat}" == yes ]] && cat "${out}/${name}.stat.txt"
