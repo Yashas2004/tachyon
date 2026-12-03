@@ -1,0 +1,3699 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1600" height="1006" onload="init(evt)" viewBox="0 0 1600 1006" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1600.0" height="1006.0" fill="url(#background)"  />
+<text id="title" x="800.00" y="24" >srv_1c_100k</text>
+<text id="subtitle" x="800.00" y="48" >cpu-clock, 4999 Hz, 6.6.87.2-microsoft-standard-WSL2</text>
+<text id="details" x="10.00" y="989" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1490.00" y="24" >Search</text>
+<text id="ignorecase" x="1574.00" y="24" >ic</text>
+<text id="matched" x="1490.00" y="989" > </text>
+<g id="frames">
+<g >
+<title>process_backlog (950 samples, 1.58%)</title><rect x="1136.8" y="397" width="25.0" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1139.80" y="407.5" >p..</text>
+</g>
+<g >
+<title>(anonymous namespace)::LoadClient::receive (223 samples, 0.37%)</title><rect x="1278.4" y="845" width="5.9" height="15.0" fill="rgb(217,217,65)" rx="2" ry="2" />
+<text  x="1281.38" y="855.5" ></text>
+</g>
+<g >
+<title>unsigned long tachyon::net::write_message&lt;tachyon::net::Fill&gt; (4 samples, 0.01%)</title><rect x="1188.0" y="813" width="0.1" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="1190.97" y="823.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver_finish (805 samples, 1.34%)</title><rect x="1227.3" y="365" width="21.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1230.31" y="375.5" ></text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::on_event (54 samples, 0.09%)</title><rect x="1186.7" y="845" width="1.4" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1189.66" y="855.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (4 samples, 0.01%)</title><rect x="1201.2" y="717" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1204.24" y="727.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock (73 samples, 0.12%)</title><rect x="1141.7" y="269" width="1.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1144.69" y="279.5" ></text>
+</g>
+<g >
+<title>tachyon::TscClock::ordered_ticks (676 samples, 1.13%)</title><rect x="1567.8" y="797" width="17.8" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1570.77" y="807.5" ></text>
+</g>
+<g >
+<title>release_sock (42 samples, 0.07%)</title><rect x="1201.8" y="749" width="1.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1204.79" y="759.5" ></text>
+</g>
+<g >
+<title>tcp_v4_rcv (57 samples, 0.09%)</title><rect x="1523.9" y="269" width="1.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1526.90" y="279.5" ></text>
+</g>
+<g >
+<title>sk_reset_timer (8 samples, 0.01%)</title><rect x="1264.2" y="653" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1267.20" y="663.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (14 samples, 0.02%)</title><rect x="1430.2" y="685" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1433.18" y="695.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (1,330 samples, 2.21%)</title><rect x="1129.9" y="493" width="35.0" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1132.93" y="503.5" >__..</text>
+</g>
+<g >
+<title>napi_consume_skb (84 samples, 0.14%)</title><rect x="1162.5" y="413" width="2.2" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1165.53" y="423.5" ></text>
+</g>
+<g >
+<title>tcp_queue_rcv (46 samples, 0.08%)</title><rect x="1157.9" y="237" width="1.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1160.90" y="247.5" ></text>
+</g>
+<g >
+<title>selinux_socket_recvmsg (4 samples, 0.01%)</title><rect x="796.9" y="557" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="799.90" y="567.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_uncharge_skmem (55 samples, 0.09%)</title><rect x="1520.1" y="653" width="1.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1523.06" y="663.5" ></text>
+</g>
+<g >
+<title>__put_user_nocheck_8 (6 samples, 0.01%)</title><rect x="713.8" y="621" width="0.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="716.80" y="631.5" ></text>
+</g>
+<g >
+<title>tcp_sendmsg (2,780 samples, 4.63%)</title><rect x="1110.4" y="717" width="73.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1113.38" y="727.5" >tcp_send..</text>
+</g>
+<g >
+<title>release_sock (4 samples, 0.01%)</title><rect x="1110.3" y="717" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1113.27" y="727.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (3,003 samples, 5.00%)</title><rect x="1107.0" y="813" width="79.0" height="15.0" fill="rgb(245,145,0)" rx="2" ry="2" />
+<text  x="1110.01" y="823.5" >entry_SYS..</text>
+</g>
+<g >
+<title>__rcu_read_lock (25 samples, 0.04%)</title><rect x="748.2" y="573" width="0.6" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="751.19" y="583.5" ></text>
+</g>
+<g >
+<title>tcp_rbtree_insert (4 samples, 0.01%)</title><rect x="1174.6" y="621" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1177.61" y="631.5" ></text>
+</g>
+<g >
+<title>loopback_xmit (85 samples, 0.14%)</title><rect x="1255.2" y="525" width="2.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1258.18" y="535.5" ></text>
+</g>
+<g >
+<title>void tachyon::net::ReportPublisher::emit&lt;tachyon::net::Cancelled&gt; (11 samples, 0.02%)</title><rect x="1187.7" y="829" width="0.2" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="1190.66" y="839.5" ></text>
+</g>
+<g >
+<title>selinux_ip_postroute_compat (44 samples, 0.07%)</title><rect x="1258.6" y="573" width="1.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1261.62" y="583.5" ></text>
+</g>
+<g >
+<title>__pv_queued_spin_lock_slowpath (8 samples, 0.01%)</title><rect x="1231.1" y="301" width="0.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1234.07" y="311.5" ></text>
+</g>
+<g >
+<title>skb_attempt_defer_free (63 samples, 0.10%)</title><rect x="786.8" y="525" width="1.7" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="789.84" y="535.5" ></text>
+</g>
+<g >
+<title>tcp_established_options (4 samples, 0.01%)</title><rect x="1170.6" y="621" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1173.58" y="631.5" ></text>
+</g>
+<g >
+<title>in_lock_functions (4 samples, 0.01%)</title><rect x="782.8" y="509" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="785.77" y="519.5" ></text>
+</g>
+<g >
+<title>ktime_get (5 samples, 0.01%)</title><rect x="1245.8" y="269" width="0.1" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1248.76" y="279.5" ></text>
+</g>
+<g >
+<title>__this_cpu_preempt_check (28 samples, 0.05%)</title><rect x="1486.4" y="653" width="0.7" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1489.38" y="663.5" ></text>
+</g>
+<g >
+<title>ip_protocol_deliver_rcu (820 samples, 1.37%)</title><rect x="1137.8" y="301" width="21.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1140.77" y="311.5" >i..</text>
+</g>
+<g >
+<title>preempt_count_sub (5 samples, 0.01%)</title><rect x="1256.5" y="445" width="0.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1259.54" y="455.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock (8 samples, 0.01%)</title><rect x="1161.8" y="413" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1164.85" y="423.5" ></text>
+</g>
+<g >
+<title>__tcp_cleanup_rbuf (153 samples, 0.25%)</title><rect x="1522.0" y="669" width="4.0" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1525.01" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_current_mss (8 samples, 0.01%)</title><rect x="1266.7" y="717" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1269.73" y="727.5" ></text>
+</g>
+<g >
+<title>ip_rcv_finish_core.constprop.0 (6 samples, 0.01%)</title><rect x="1248.9" y="381" width="0.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1251.89" y="391.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock (60 samples, 0.10%)</title><rect x="1143.6" y="269" width="1.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1146.61" y="279.5" ></text>
+</g>
+<g >
+<title>__libc_recv (10,152 samples, 16.91%)</title><rect x="1286.3" y="845" width="267.2" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="1289.33" y="855.5" >__libc_recv</text>
+</g>
+<g >
+<title>__errno_location (21 samples, 0.03%)</title><rect x="1284.3" y="845" width="0.5" height="15.0" fill="rgb(233,98,98)" rx="2" ry="2" />
+<text  x="1287.25" y="855.5" ></text>
+</g>
+<g >
+<title>__napi_poll (964 samples, 1.61%)</title><rect x="1136.4" y="413" width="25.4" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1139.43" y="423.5" >_..</text>
+</g>
+<g >
+<title>refill_stock (27 samples, 0.04%)</title><rect x="794.1" y="477" width="0.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="797.05" y="487.5" ></text>
+</g>
+<g >
+<title>sock_def_readable (14 samples, 0.02%)</title><rect x="1156.5" y="221" width="0.4" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1159.53" y="231.5" ></text>
+</g>
+<g >
+<title>skb_release_data (57 samples, 0.09%)</title><rect x="1252.9" y="445" width="1.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1255.89" y="455.5" ></text>
+</g>
+<g >
+<title>__rdtsc (675 samples, 1.12%)</title><rect x="1567.8" y="781" width="17.7" height="15.0" fill="rgb(85,197,197)" rx="2" ry="2" />
+<text  x="1570.77" y="791.5" ></text>
+</g>
+<g >
+<title>skb_clone (20 samples, 0.03%)</title><rect x="1260.9" y="669" width="0.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1263.91" y="679.5" ></text>
+</g>
+<g >
+<title>size (5 samples, 0.01%)</title><rect x="1553.6" y="829" width="0.2" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="1556.64" y="839.5" ></text>
+</g>
+<g >
+<title>tachyon::TscClock::ticks_to_ns (168 samples, 0.28%)</title><rect x="1585.6" y="797" width="4.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1588.55" y="807.5" ></text>
+</g>
+<g >
+<title>tcp_v4_do_rcv (45 samples, 0.07%)</title><rect x="1524.2" y="253" width="1.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1527.22" y="263.5" ></text>
+</g>
+<g >
+<title>__fdget (69 samples, 0.11%)</title><rect x="1183.6" y="717" width="1.8" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1186.63" y="727.5" ></text>
+</g>
+<g >
+<title>ip_queue_xmit (1,791 samples, 2.98%)</title><rect x="1122.7" y="621" width="47.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1125.75" y="631.5" >ip_q..</text>
+</g>
+<g >
+<title>do_softirq.part.0 (1,318 samples, 2.19%)</title><rect x="1219.9" y="525" width="34.7" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1222.89" y="535.5" >do..</text>
+</g>
+<g >
+<title>rb_first (8 samples, 0.01%)</title><rect x="1150.5" y="237" width="0.2" height="15.0" fill="rgb(221,121,0)" rx="2" ry="2" />
+<text  x="1153.45" y="247.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (14 samples, 0.02%)</title><rect x="1202.0" y="733" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1205.03" y="743.5" ></text>
+</g>
+<g >
+<title>tachyon::net::FrameAssembler::writable (17 samples, 0.03%)</title><rect x="1283.8" y="829" width="0.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1286.80" y="839.5" ></text>
+</g>
+<g >
+<title>alloc_pages (5 samples, 0.01%)</title><rect x="1119.0" y="653" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1121.96" y="663.5" ></text>
+</g>
+<g >
+<title>lock_sock_nested (22 samples, 0.04%)</title><rect x="1421.5" y="717" width="0.6" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1424.50" y="727.5" ></text>
+</g>
+<g >
+<title>import_single_range (6 samples, 0.01%)</title><rect x="798.2" y="605" width="0.1" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="801.18" y="615.5" ></text>
+</g>
+<g >
+<title>kmem_cache_alloc_node (12 samples, 0.02%)</title><rect x="1181.1" y="637" width="0.3" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1184.05" y="647.5" ></text>
+</g>
+<g >
+<title>__pv_queued_spin_lock_slowpath (4 samples, 0.01%)</title><rect x="1430.1" y="685" width="0.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1433.07" y="695.5" ></text>
+</g>
+<g >
+<title>ip_finish_output2 (1,554 samples, 2.59%)</title><rect x="1127.2" y="525" width="40.9" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1130.25" y="535.5" >ip_..</text>
+</g>
+<g >
+<title>ip_local_deliver_finish (825 samples, 1.37%)</title><rect x="1137.7" y="317" width="21.7" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1140.67" y="327.5" >i..</text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (508 samples, 0.85%)</title><rect x="1452.6" y="685" width="13.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1455.65" y="695.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (11 samples, 0.02%)</title><rect x="788.1" y="493" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="791.13" y="503.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb_core.constprop.0 (19 samples, 0.03%)</title><rect x="1137.0" y="349" width="0.5" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1139.98" y="359.5" ></text>
+</g>
+<g >
+<title>ip_finish_output2 (98 samples, 0.16%)</title><rect x="1523.4" y="509" width="2.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.35" y="519.5" ></text>
+</g>
+<g >
+<title>__skb_clone (16 samples, 0.03%)</title><rect x="1261.0" y="653" width="0.4" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1264.02" y="663.5" ></text>
+</g>
+<g >
+<title>simple_copy_to_iter (156 samples, 0.26%)</title><rect x="1515.9" y="653" width="4.1" height="15.0" fill="rgb(234,134,0)" rx="2" ry="2" />
+<text  x="1518.90" y="663.5" ></text>
+</g>
+<g >
+<title>avc_has_perm_noaudit (5 samples, 0.01%)</title><rect x="1147.3" y="157" width="0.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1150.32" y="167.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (2,929 samples, 4.88%)</title><rect x="1108.7" y="781" width="77.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1111.72" y="791.5" >x64_sys_..</text>
+</g>
+<g >
+<title>ip_local_deliver (827 samples, 1.38%)</title><rect x="1137.6" y="333" width="21.8" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1140.61" y="343.5" >i..</text>
+</g>
+<g >
+<title>mod_timer (9 samples, 0.01%)</title><rect x="1175.8" y="605" width="0.2" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1178.77" y="615.5" ></text>
+</g>
+<g >
+<title>refill_stock (23 samples, 0.04%)</title><rect x="1520.9" y="637" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1523.90" y="647.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (18 samples, 0.03%)</title><rect x="1469.3" y="685" width="0.5" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1472.33" y="695.5" ></text>
+</g>
+<g >
+<title>__this_cpu_preempt_check (5 samples, 0.01%)</title><rect x="781.1" y="493" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="784.08" y="503.5" ></text>
+</g>
+<g >
+<title>__fget_light (470 samples, 0.78%)</title><rect x="1535.1" y="717" width="12.4" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1538.11" y="727.5" ></text>
+</g>
+<g >
+<title>avc_has_perm_noaudit (14 samples, 0.02%)</title><rect x="1259.3" y="525" width="0.4" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1262.33" y="535.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (785 samples, 1.31%)</title><rect x="777.7" y="669" width="20.7" height="15.0" fill="rgb(245,145,0)" rx="2" ry="2" />
+<text  x="780.71" y="679.5" ></text>
+</g>
+<g >
+<title>in_lock_functions (27 samples, 0.04%)</title><rect x="1483.3" y="669" width="0.7" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1486.25" y="679.5" ></text>
+</g>
+<g >
+<title>sk_forced_mem_schedule (66 samples, 0.11%)</title><rect x="1272.2" y="717" width="1.7" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1275.20" y="727.5" ></text>
+</g>
+<g >
+<title>ep_done_scan (20 samples, 0.03%)</title><rect x="752.7" y="605" width="0.6" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="755.74" y="615.5" ></text>
+</g>
+<g >
+<title>__ip_local_out (52 samples, 0.09%)</title><rect x="1123.9" y="573" width="1.3" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1126.88" y="583.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (29 samples, 0.05%)</title><rect x="1552.7" y="813" width="0.8" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1555.69" y="823.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb_one_core (884 samples, 1.47%)</title><rect x="1136.9" y="365" width="23.3" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1139.90" y="375.5" >_..</text>
+</g>
+<g >
+<title>__sys_sendto (2,900 samples, 4.83%)</title><rect x="1109.2" y="749" width="76.3" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1112.20" y="759.5" >__sys_se..</text>
+</g>
+<g >
+<title>nf_hook_slow (61 samples, 0.10%)</title><rect x="1258.4" y="605" width="1.6" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1261.36" y="615.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (7 samples, 0.01%)</title><rect x="1241.6" y="205" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1244.60" y="215.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (721 samples, 1.20%)</title><rect x="779.4" y="637" width="18.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="782.37" y="647.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb (13 samples, 0.02%)</title><rect x="795.2" y="205" width="0.4" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="798.21" y="215.5" ></text>
+</g>
+<g >
+<title>tcp_tso_segs (15 samples, 0.02%)</title><rect x="1176.0" y="637" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1179.00" y="647.5" ></text>
+</g>
+<g >
+<title>nf_hook_slow (6 samples, 0.01%)</title><rect x="1213.3" y="605" width="0.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1216.34" y="615.5" ></text>
+</g>
+<g >
+<title>tachyon::net::TcpGateway::backpressure_allows_reading (79 samples, 0.13%)</title><rect x="503.3" y="717" width="2.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="506.33" y="727.5" ></text>
+</g>
+<g >
+<title>void std::thread::_Invoker&lt;std::tuple&lt;tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}&gt; &gt;::_M_invoke&lt;0ul&gt; (14,979 samples, 24.95%)</title><rect x="405.6" y="845" width="394.1" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="408.55" y="855.5" >void std::thread::_Invoker&lt;std::tuple&lt;tachyon::Pipeli..</text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (7 samples, 0.01%)</title><rect x="1470.0" y="669" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1473.02" y="679.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver (11 samples, 0.02%)</title><rect x="795.2" y="157" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.21" y="167.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (2,411 samples, 4.02%)</title><rect x="708.1" y="653" width="63.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="711.06" y="663.5" >x64_sy..</text>
+</g>
+<g >
+<title>append_command (17 samples, 0.03%)</title><rect x="1566.1" y="829" width="0.5" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="1569.11" y="839.5" ></text>
+</g>
+<g >
+<title>__x64_sys_recvfrom (31 samples, 0.05%)</title><rect x="1352.9" y="797" width="0.8" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1355.87" y="807.5" ></text>
+</g>
+<g >
+<title>__this_cpu_preempt_check (28 samples, 0.05%)</title><rect x="1453.2" y="653" width="0.7" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1456.20" y="663.5" ></text>
+</g>
+<g >
+<title>__netif_rx (48 samples, 0.08%)</title><rect x="1165.3" y="461" width="1.3" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1168.29" y="471.5" ></text>
+</g>
+<g >
+<title>kfree_skbmem (18 samples, 0.03%)</title><rect x="1162.7" y="397" width="0.5" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1165.69" y="407.5" ></text>
+</g>
+<g >
+<title>tcp_rate_check_app_limited (4 samples, 0.01%)</title><rect x="1114.0" y="701" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1116.98" y="711.5" ></text>
+</g>
+<g >
+<title>kmalloc_reserve (6 samples, 0.01%)</title><rect x="1522.9" y="605" width="0.1" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1525.85" y="615.5" ></text>
+</g>
+<g >
+<title>mod_timer (6 samples, 0.01%)</title><rect x="1264.3" y="637" width="0.1" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1267.25" y="647.5" ></text>
+</g>
+<g >
+<title>sk_filter_trim_cap (36 samples, 0.06%)</title><rect x="1146.6" y="253" width="0.9" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1149.56" y="263.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (5 samples, 0.01%)</title><rect x="1187.2" y="813" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1190.21" y="823.5" ></text>
+</g>
+<g >
+<title>selinux_ip_postroute (10 samples, 0.02%)</title><rect x="1260.0" y="605" width="0.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1262.97" y="615.5" ></text>
+</g>
+<g >
+<title>epoll_wait (8,247 samples, 13.73%)</title><rect x="556.0" y="701" width="217.0" height="15.0" fill="rgb(248,120,120)" rx="2" ry="2" />
+<text  x="558.95" y="711.5" >epoll_wait</text>
+</g>
+<g >
+<title>lock_sock_nested (47 samples, 0.08%)</title><rect x="780.5" y="541" width="1.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="783.48" y="551.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (10 samples, 0.02%)</title><rect x="1175.1" y="557" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1178.06" y="567.5" ></text>
+</g>
+<g >
+<title>do_softirq.part.0 (89 samples, 0.15%)</title><rect x="1523.5" y="461" width="2.3" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1526.46" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::cpu_relax (114 samples, 0.19%)</title><rect x="1099.2" y="861" width="3.0" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1102.17" y="871.5" ></text>
+</g>
+<g >
+<title>ip_finish_output2 (1,611 samples, 2.68%)</title><rect x="1215.9" y="573" width="42.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1218.94" y="583.5" >ip_..</text>
+</g>
+<g >
+<title>tcp_rate_check_app_limited (41 samples, 0.07%)</title><rect x="1265.5" y="733" width="1.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1268.52" y="743.5" ></text>
+</g>
+<g >
+<title>fput (7 samples, 0.01%)</title><rect x="756.6" y="605" width="0.1" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="759.56" y="615.5" ></text>
+</g>
+<g >
+<title>__memmove_avx_unaligned_erms (79 samples, 0.13%)</title><rect x="799.7" y="877" width="2.1" height="15.0" fill="rgb(236,102,102)" rx="2" ry="2" />
+<text  x="802.71" y="887.5" ></text>
+</g>
+<g >
+<title>_raw_write_unlock_irq (25 samples, 0.04%)</title><rect x="752.1" y="605" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="755.06" y="615.5" ></text>
+</g>
+<g >
+<title>__send (3,071 samples, 5.11%)</title><rect x="1194.4" y="877" width="80.8" height="15.0" fill="rgb(231,95,95)" rx="2" ry="2" />
+<text  x="1197.42" y="887.5" >__send</text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (19 samples, 0.03%)</title><rect x="781.9" y="493" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="784.87" y="503.5" ></text>
+</g>
+<g >
+<title>tcp_write_xmit (2,167 samples, 3.61%)</title><rect x="1119.5" y="653" width="57.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1122.54" y="663.5" >tcp_wr..</text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::RingSink&lt;16384ul&gt; &gt;::add_market (5 samples, 0.01%)</title><rect x="398.8" y="845" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="401.84" y="855.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb_one_core (848 samples, 1.41%)</title><rect x="1226.8" y="413" width="22.3" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1229.76" y="423.5" >_..</text>
+</g>
+<g >
+<title>tcp_rate_skb_delivered (4 samples, 0.01%)</title><rect x="1248.3" y="285" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1251.26" y="295.5" ></text>
+</g>
+<g >
+<title>release_sock (1,303 samples, 2.17%)</title><rect x="1467.0" y="701" width="34.3" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1469.99" y="711.5" >re..</text>
+</g>
+<g >
+<title>tachyon::SpscRing&lt;tachyon::Command, 512ul, tachyon::SpscTuning{true, true}&gt;::try_pop_batch (1,470 samples, 2.45%)</title><rect x="360.1" y="861" width="38.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="363.14" y="871.5" >tac..</text>
+</g>
+<g >
+<title>process_backlog (946 samples, 1.58%)</title><rect x="1226.4" y="445" width="24.9" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1229.42" y="455.5" >p..</text>
+</g>
+<g >
+<title>preempt_count_sub (4 samples, 0.01%)</title><rect x="1162.4" y="397" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1165.37" y="407.5" ></text>
+</g>
+<g >
+<title>tcp_recvmsg_locked (497 samples, 0.83%)</title><rect x="783.7" y="541" width="13.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="786.71" y="551.5" ></text>
+</g>
+<g >
+<title>try_charge_memcg (22 samples, 0.04%)</title><rect x="1182.8" y="637" width="0.6" height="15.0" fill="rgb(234,134,0)" rx="2" ry="2" />
+<text  x="1185.84" y="647.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock (12 samples, 0.02%)</title><rect x="1231.0" y="317" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1233.97" y="327.5" ></text>
+</g>
+<g >
+<title>__build_skb_around (7 samples, 0.01%)</title><rect x="1180.3" y="653" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1183.32" y="663.5" ></text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::on_batch_end (3,187 samples, 5.31%)</title><rect x="1102.2" y="861" width="83.8" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1105.17" y="871.5" >tachyon::..</text>
+</g>
+<g >
+<title>__sys_sendto (2,876 samples, 4.79%)</title><rect x="1199.1" y="797" width="75.6" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1202.05" y="807.5" >__sys_se..</text>
+</g>
+<g >
+<title>ip_output (105 samples, 0.17%)</title><rect x="1523.2" y="557" width="2.8" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.25" y="567.5" ></text>
+</g>
+<g >
+<title>__irq_exit_rcu (4 samples, 0.01%)</title><rect x="1102.1" y="781" width="0.1" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1105.07" y="791.5" ></text>
+</g>
+<g >
+<title>__rcu_read_lock (6 samples, 0.01%)</title><rect x="1168.6" y="477" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1171.58" y="487.5" ></text>
+</g>
+<g >
+<title>lock_sock_nested (38 samples, 0.06%)</title><rect x="1200.8" y="749" width="1.0" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1203.79" y="759.5" ></text>
+</g>
+<g >
+<title>sock_def_readable (139 samples, 0.23%)</title><rect x="1242.0" y="269" width="3.7" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1244.99" y="279.5" ></text>
+</g>
+<g >
+<title>__libc_start_call_main (15,046 samples, 25.06%)</title><rect x="1194.1" y="893" width="395.9" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="1197.11" y="903.5" >__libc_start_call_main</text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (113 samples, 0.19%)</title><rect x="1242.7" y="221" width="3.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1245.68" y="231.5" ></text>
+</g>
+<g >
+<title>tachyon::net::TcpGateway::poll_events (10,166 samples, 16.93%)</title><rect x="505.5" y="717" width="267.5" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="508.46" y="727.5" >tachyon::net::TcpGateway::poll_events</text>
+</g>
+<g >
+<title>sk_reset_timer (19 samples, 0.03%)</title><rect x="1174.9" y="605" width="0.5" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1177.87" y="615.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (6 samples, 0.01%)</title><rect x="1127.1" y="525" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1130.09" y="535.5" ></text>
+</g>
+<g >
+<title>tachyon::net::TcpGateway::poll_events (50 samples, 0.08%)</title><rect x="798.4" y="733" width="1.3" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="801.37" y="743.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_uncharge_skmem (48 samples, 0.08%)</title><rect x="793.5" y="493" width="1.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="796.50" y="503.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_established (408 samples, 0.68%)</title><rect x="1148.5" y="253" width="10.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1151.51" y="263.5" ></text>
+</g>
+<g >
+<title>mod_timer (17 samples, 0.03%)</title><rect x="1174.9" y="589" width="0.5" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1177.92" y="599.5" ></text>
+</g>
+<g >
+<title>release_sock (64 samples, 0.11%)</title><rect x="781.7" y="541" width="1.7" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="784.71" y="551.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (13 samples, 0.02%)</title><rect x="1429.7" y="685" width="0.4" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1432.73" y="695.5" ></text>
+</g>
+<g >
+<title>__ip_local_out (48 samples, 0.08%)</title><rect x="1212.8" y="621" width="1.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1215.76" y="631.5" ></text>
+</g>
+<g >
+<title>syscall_enter_from_user_mode (2,487 samples, 4.14%)</title><rect x="642.6" y="653" width="65.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="645.60" y="663.5" >syscall..</text>
+</g>
+<g >
+<title>tcp_ack_update_rtt (4 samples, 0.01%)</title><rect x="1155.3" y="221" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1158.27" y="231.5" ></text>
+</g>
+<g >
+<title>ip_local_out (1,746 samples, 2.91%)</title><rect x="1123.6" y="589" width="45.9" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1126.56" y="599.5" >ip_l..</text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (13 samples, 0.02%)</title><rect x="781.3" y="509" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="784.29" y="519.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb_one_core (63 samples, 0.10%)</title><rect x="1523.8" y="349" width="1.7" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1526.82" y="359.5" ></text>
+</g>
+<g >
+<title>std::__invoke_result&lt;tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}&gt;::type std::__invoke&lt;tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}&gt; (14,979 samples, 24.95%)</title><rect x="405.6" y="829" width="394.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="408.55" y="839.5" >std::__invoke_result&lt;tachyon::Pipeline&lt;tachyon::net::..</text>
+</g>
+<g >
+<title>kmem_cache_free (8 samples, 0.01%)</title><rect x="1163.0" y="381" width="0.2" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1165.95" y="391.5" ></text>
+</g>
+<g >
+<title>__pv_queued_spin_lock_slowpath (444 samples, 0.74%)</title><rect x="1438.2" y="669" width="11.7" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1441.20" y="679.5" ></text>
+</g>
+<g >
+<title>mod_memcg_state (30 samples, 0.05%)</title><rect x="1520.1" y="637" width="0.8" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1523.11" y="647.5" ></text>
+</g>
+<g >
+<title>__x64_sys_sendto (2,914 samples, 4.85%)</title><rect x="1109.1" y="765" width="76.7" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1112.12" y="775.5" >__x64_sy..</text>
+</g>
+<g >
+<title>inet_ehashfn (5 samples, 0.01%)</title><rect x="1141.4" y="253" width="0.2" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1144.43" y="263.5" ></text>
+</g>
+<g >
+<title>ip_finish_output (99 samples, 0.16%)</title><rect x="1523.3" y="541" width="2.6" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.32" y="551.5" ></text>
+</g>
+<g >
+<title>main (13 samples, 0.02%)</title><rect x="1275.2" y="861" width="0.4" height="15.0" fill="rgb(71,184,184)" rx="2" ry="2" />
+<text  x="1278.23" y="871.5" ></text>
+</g>
+<g >
+<title>tcp_ack (213 samples, 0.35%)</title><rect x="1150.7" y="237" width="5.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1153.66" y="247.5" ></text>
+</g>
+<g >
+<title>tcp_event_new_data_sent (84 samples, 0.14%)</title><rect x="1173.2" y="637" width="2.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1176.16" y="647.5" ></text>
+</g>
+<g >
+<title>__mod_timer (17 samples, 0.03%)</title><rect x="1174.9" y="573" width="0.5" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1177.92" y="583.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (93 samples, 0.15%)</title><rect x="1485.9" y="669" width="2.5" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1488.93" y="679.5" ></text>
+</g>
+<g >
+<title>_start (15,046 samples, 25.06%)</title><rect x="1194.1" y="925" width="395.9" height="15.0" fill="rgb(233,98,98)" rx="2" ry="2" />
+<text  x="1197.11" y="935.5" >_start</text>
+</g>
+<g >
+<title>do_syscall_64 (7,634 samples, 12.71%)</title><rect x="1351.4" y="813" width="200.9" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1354.43" y="823.5" >do_syscall_64</text>
+</g>
+<g >
+<title>__rcu_read_unlock (13 samples, 0.02%)</title><rect x="1226.0" y="445" width="0.4" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1229.02" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::run_publisher (14,772 samples, 24.60%)</title><rect x="801.8" y="877" width="388.7" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="804.84" y="887.5" >tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon:..</text>
+</g>
+<g >
+<title>tcp_rcv_established (43 samples, 0.07%)</title><rect x="1524.3" y="237" width="1.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1527.27" y="247.5" ></text>
+</g>
+<g >
+<title>selinux_xfrm_postroute_last (23 samples, 0.04%)</title><rect x="1259.2" y="557" width="0.6" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1262.18" y="567.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (10 samples, 0.02%)</title><rect x="1469.0" y="685" width="0.3" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1472.02" y="695.5" ></text>
+</g>
+<g >
+<title>__ip_finish_output (1,588 samples, 2.64%)</title><rect x="1126.4" y="541" width="41.7" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1129.35" y="551.5" >__i..</text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::left_book (23 samples, 0.04%)</title><rect x="1186.1" y="845" width="0.6" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1189.05" y="855.5" ></text>
+</g>
+<g >
+<title>avc_has_perm (28 samples, 0.05%)</title><rect x="1168.5" y="493" width="0.8" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1171.53" y="503.5" ></text>
+</g>
+<g >
+<title>epoll_wait (38 samples, 0.06%)</title><rect x="500.7" y="717" width="1.0" height="15.0" fill="rgb(248,120,120)" rx="2" ry="2" />
+<text  x="503.67" y="727.5" ></text>
+</g>
+<g >
+<title>tcp_send_ack (26 samples, 0.04%)</title><rect x="794.9" y="493" width="0.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="797.95" y="503.5" ></text>
+</g>
+<g >
+<title>tcp_push (2,162 samples, 3.60%)</title><rect x="1208.6" y="733" width="56.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1211.63" y="743.5" >tcp_push</text>
+</g>
+<g >
+<title>netif_rx_internal (52 samples, 0.09%)</title><rect x="1255.3" y="493" width="1.4" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="1258.33" y="503.5" ></text>
+</g>
+<g >
+<title>tcp_data_ready (15 samples, 0.02%)</title><rect x="1156.5" y="237" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1159.51" y="247.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_enable_asynccancel (36 samples, 0.06%)</title><rect x="774.3" y="685" width="0.9" height="15.0" fill="rgb(228,91,91)" rx="2" ry="2" />
+<text  x="777.27" y="695.5" ></text>
+</g>
+<g >
+<title>inet_sendmsg (2,799 samples, 4.66%)</title><rect x="1109.9" y="733" width="73.7" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1112.93" y="743.5" >inet_sen..</text>
+</g>
+<g >
+<title>__alloc_skb (188 samples, 0.31%)</title><rect x="1267.1" y="717" width="5.0" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1270.12" y="727.5" ></text>
+</g>
+<g >
+<title>syscall_enter_from_user_mode (37 samples, 0.06%)</title><rect x="1107.7" y="781" width="1.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1110.70" y="791.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (1,254 samples, 2.09%)</title><rect x="1131.8" y="445" width="33.0" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1134.80" y="455.5" >ha..</text>
+</g>
+<g >
+<title>skb_free_head (11 samples, 0.02%)</title><rect x="1164.4" y="381" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1167.40" y="391.5" ></text>
+</g>
+<g >
+<title>__sk_dst_check (9 samples, 0.01%)</title><rect x="1123.3" y="589" width="0.3" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1126.33" y="599.5" ></text>
+</g>
+<g >
+<title>tcp_recvmsg_locked (20 samples, 0.03%)</title><rect x="1527.5" y="717" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1530.53" y="727.5" ></text>
+</g>
+<g >
+<title>kfree_skbmem (18 samples, 0.03%)</title><rect x="1252.4" y="445" width="0.5" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1255.41" y="455.5" ></text>
+</g>
+<g >
+<title>tcp_v4_do_rcv (4 samples, 0.01%)</title><rect x="1112.3" y="669" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1115.27" y="679.5" ></text>
+</g>
+<g >
+<title>skb_page_frag_refill (54 samples, 0.09%)</title><rect x="1207.2" y="717" width="1.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1210.18" y="727.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (5,037 samples, 8.39%)</title><rect x="640.4" y="685" width="132.6" height="15.0" fill="rgb(245,145,0)" rx="2" ry="2" />
+<text  x="643.42" y="695.5" >entry_SYSCALL_64..</text>
+</g>
+<g >
+<title>__skb_datagram_iter (211 samples, 0.35%)</title><rect x="1514.5" y="669" width="5.5" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1517.46" y="679.5" ></text>
+</g>
+<g >
+<title>syscall_exit_to_user_mode (20 samples, 0.03%)</title><rect x="771.5" y="669" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="774.50" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_ack (5 samples, 0.01%)</title><rect x="795.3" y="61" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="798.34" y="71.5" ></text>
+</g>
+<g >
+<title>tcp_send_ack (129 samples, 0.21%)</title><rect x="1522.6" y="653" width="3.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1525.64" y="663.5" ></text>
+</g>
+<g >
+<title>read_tsc (24 samples, 0.04%)</title><rect x="796.2" y="493" width="0.6" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="799.16" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::net::TcpGateway::step (948 samples, 1.58%)</title><rect x="773.4" y="701" width="25.0" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="776.42" y="711.5" >t..</text>
+</g>
+<g >
+<title>x64_sys_call (12 samples, 0.02%)</title><rect x="1274.9" y="845" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1277.91" y="855.5" ></text>
+</g>
+<g >
+<title>__sk_dst_check (5 samples, 0.01%)</title><rect x="1212.4" y="637" width="0.2" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1215.42" y="647.5" ></text>
+</g>
+<g >
+<title>inet_sendmsg (2,820 samples, 4.70%)</title><rect x="1199.9" y="781" width="74.2" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1202.87" y="791.5" >inet_sen..</text>
+</g>
+<g >
+<title>__skb_clone (26 samples, 0.04%)</title><rect x="1169.9" y="605" width="0.7" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1172.90" y="615.5" ></text>
+</g>
+<g >
+<title>kmem_cache_free (6 samples, 0.01%)</title><rect x="1254.2" y="413" width="0.2" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1257.23" y="423.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (4 samples, 0.01%)</title><rect x="1214.1" y="621" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1217.10" y="631.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irq (56 samples, 0.09%)</title><rect x="1160.3" y="381" width="1.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1163.27" y="391.5" ></text>
+</g>
+<g >
+<title>sock_recvmsg (18 samples, 0.03%)</title><rect x="1551.0" y="765" width="0.5" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1553.98" y="775.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_charge_skmem (4 samples, 0.01%)</title><rect x="1241.9" y="221" width="0.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1244.86" y="231.5" ></text>
+</g>
+<g >
+<title>copyin (24 samples, 0.04%)</title><rect x="1117.1" y="669" width="0.6" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1120.09" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_check_space (4 samples, 0.01%)</title><rect x="1470.4" y="653" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1473.44" y="663.5" ></text>
+</g>
+<g >
+<title>security_sock_rcv_skb (5 samples, 0.01%)</title><rect x="1231.8" y="301" width="0.1" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1234.78" y="311.5" ></text>
+</g>
+<g >
+<title>main (9 samples, 0.01%)</title><rect x="1566.6" y="797" width="0.2" height="15.0" fill="rgb(71,184,184)" rx="2" ry="2" />
+<text  x="1569.61" y="807.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (8 samples, 0.01%)</title><rect x="1231.3" y="301" width="0.2" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1234.28" y="311.5" ></text>
+</g>
+<g >
+<title>selinux_sock_rcv_skb_compat (20 samples, 0.03%)</title><rect x="1147.0" y="205" width="0.5" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1149.95" y="215.5" ></text>
+</g>
+<g >
+<title>skb_copy_datagram_iter (184 samples, 0.31%)</title><rect x="788.5" y="525" width="4.8" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="791.50" y="535.5" ></text>
+</g>
+<g >
+<title>raw_local_deliver (4 samples, 0.01%)</title><rect x="1227.5" y="333" width="0.1" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1230.52" y="343.5" ></text>
+</g>
+<g >
+<title>__sys_recvfrom (14 samples, 0.02%)</title><rect x="1400.9" y="781" width="0.3" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1403.87" y="791.5" ></text>
+</g>
+<g >
+<title>tachyon::SpscRing&lt;tachyon::Outbound, 16384ul, tachyon::SpscTuning{true, true}&gt;::try_pop_batch (1,115 samples, 1.86%)</title><rect x="1069.8" y="861" width="29.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1072.83" y="871.5" >ta..</text>
+</g>
+<g >
+<title>ip_queue_xmit (22 samples, 0.04%)</title><rect x="795.1" y="445" width="0.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.05" y="455.5" ></text>
+</g>
+<g >
+<title>preempt_count_add (5 samples, 0.01%)</title><rect x="1113.4" y="669" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1116.38" y="679.5" ></text>
+</g>
+<g >
+<title>__napi_poll (13 samples, 0.02%)</title><rect x="795.2" y="237" width="0.4" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="798.21" y="247.5" ></text>
+</g>
+<g >
+<title>tcp_skb_entail (4 samples, 0.01%)</title><rect x="1266.9" y="733" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1269.94" y="743.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (8 samples, 0.01%)</title><rect x="781.1" y="509" width="0.2" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="784.08" y="519.5" ></text>
+</g>
+<g >
+<title>tcp_v4_do_rcv (9 samples, 0.01%)</title><rect x="795.3" y="93" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="798.26" y="103.5" ></text>
+</g>
+<g >
+<title>__fdget (31 samples, 0.05%)</title><rect x="797.1" y="573" width="0.8" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="800.13" y="583.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (784 samples, 1.31%)</title><rect x="777.7" y="653" width="20.6" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="780.71" y="663.5" ></text>
+</g>
+<g >
+<title>kmem_cache_free (8 samples, 0.01%)</title><rect x="1252.7" y="429" width="0.2" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1255.68" y="439.5" ></text>
+</g>
+<g >
+<title>preempt_count_add (65 samples, 0.11%)</title><rect x="1450.9" y="669" width="1.7" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1453.94" y="679.5" ></text>
+</g>
+<g >
+<title>selinux_parse_skb.constprop.0 (5 samples, 0.01%)</title><rect x="1147.1" y="189" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1150.09" y="199.5" ></text>
+</g>
+<g >
+<title>__alloc_skb (9 samples, 0.01%)</title><rect x="1522.8" y="621" width="0.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1525.77" y="631.5" ></text>
+</g>
+<g >
+<title>sock_put (19 samples, 0.03%)</title><rect x="1145.4" y="269" width="0.5" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1148.38" y="279.5" ></text>
+</g>
+<g >
+<title>__list_del_entry_valid_or_report (5 samples, 0.01%)</title><rect x="1211.3" y="669" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1214.29" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_cleanup_rbuf (17 samples, 0.03%)</title><rect x="1501.9" y="701" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1504.85" y="711.5" ></text>
+</g>
+<g >
+<title>tachyon::cpu_relax (61 samples, 0.10%)</title><rect x="403.9" y="861" width="1.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="406.95" y="871.5" ></text>
+</g>
+<g >
+<title>__sk_mem_reduce_allocated (57 samples, 0.09%)</title><rect x="793.3" y="509" width="1.5" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="796.34" y="519.5" ></text>
+</g>
+<g >
+<title>__libc_recv (880 samples, 1.47%)</title><rect x="775.2" y="685" width="23.2" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="778.21" y="695.5" >_..</text>
+</g>
+<g >
+<title>sk_reset_timer (8 samples, 0.01%)</title><rect x="1265.0" y="669" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1267.99" y="679.5" ></text>
+</g>
+<g >
+<title>ipv4_dst_check (6 samples, 0.01%)</title><rect x="1123.4" y="573" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1126.40" y="583.5" ></text>
+</g>
+<g >
+<title>tcp_push (4 samples, 0.01%)</title><rect x="1113.9" y="701" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1116.88" y="711.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_irq (5 samples, 0.01%)</title><rect x="1136.7" y="397" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1139.67" y="407.5" ></text>
+</g>
+<g >
+<title>skb_release_data (22 samples, 0.04%)</title><rect x="1472.6" y="605" width="0.6" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1475.62" y="615.5" ></text>
+</g>
+<g >
+<title>tcp_release_cb (20 samples, 0.03%)</title><rect x="1527.0" y="701" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1530.01" y="711.5" ></text>
+</g>
+<g >
+<title>skb_attempt_defer_free (78 samples, 0.13%)</title><rect x="1512.3" y="685" width="2.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1515.30" y="695.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (7 samples, 0.01%)</title><rect x="1113.6" y="669" width="0.2" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1116.62" y="679.5" ></text>
+</g>
+<g >
+<title>kmem_cache_free (11 samples, 0.02%)</title><rect x="1164.4" y="365" width="0.3" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1167.40" y="375.5" ></text>
+</g>
+<g >
+<title>dev_hard_start_xmit (90 samples, 0.15%)</title><rect x="1165.0" y="493" width="2.4" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1168.03" y="503.5" ></text>
+</g>
+<g >
+<title>tcp_mstamp_refresh (27 samples, 0.04%)</title><rect x="1157.2" y="237" width="0.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1160.16" y="247.5" ></text>
+</g>
+<g >
+<title>process_backlog (13 samples, 0.02%)</title><rect x="795.2" y="221" width="0.4" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="798.21" y="231.5" ></text>
+</g>
+<g >
+<title>__fget_light (48 samples, 0.08%)</title><rect x="750.8" y="605" width="1.2" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="753.77" y="615.5" ></text>
+</g>
+<g >
+<title>selinux_xfrm_postroute_last (29 samples, 0.05%)</title><rect x="1168.5" y="509" width="0.8" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1171.53" y="519.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::RingSink&lt;16384ul&gt; &gt;::add_limit (129 samples, 0.21%)</title><rect x="400.6" y="829" width="3.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="403.55" y="839.5" ></text>
+</g>
+<g >
+<title>flush (30 samples, 0.05%)</title><rect x="1554.5" y="845" width="0.8" height="15.0" fill="rgb(86,198,198)" rx="2" ry="2" />
+<text  x="1557.50" y="855.5" ></text>
+</g>
+<g >
+<title>__sk_mem_schedule (4 samples, 0.01%)</title><rect x="1156.4" y="205" width="0.1" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1159.40" y="215.5" ></text>
+</g>
+<g >
+<title>ktime_get (6 samples, 0.01%)</title><rect x="1171.4" y="637" width="0.1" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1174.37" y="647.5" ></text>
+</g>
+<g >
+<title>__alloc_skb (160 samples, 0.27%)</title><rect x="1177.6" y="669" width="4.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1180.55" y="679.5" ></text>
+</g>
+<g >
+<title>operator* (9 samples, 0.01%)</title><rect x="1566.6" y="829" width="0.2" height="15.0" fill="rgb(101,211,211)" rx="2" ry="2" />
+<text  x="1569.61" y="839.5" ></text>
+</g>
+<g >
+<title>__rcu_read_lock (29 samples, 0.05%)</title><rect x="748.8" y="589" width="0.8" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="751.85" y="599.5" ></text>
+</g>
+<g >
+<title>__virt_addr_valid (8 samples, 0.01%)</title><rect x="1517.4" y="621" width="0.2" height="15.0" fill="rgb(224,124,0)" rx="2" ry="2" />
+<text  x="1520.40" y="631.5" ></text>
+</g>
+<g >
+<title>tcp_v4_send_check (4 samples, 0.01%)</title><rect x="1261.7" y="669" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1264.70" y="679.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (22 samples, 0.04%)</title><rect x="781.1" y="525" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="784.08" y="535.5" ></text>
+</g>
+<g >
+<title>__virt_addr_valid (7 samples, 0.01%)</title><rect x="791.5" y="461" width="0.2" height="15.0" fill="rgb(224,124,0)" rx="2" ry="2" />
+<text  x="794.53" y="471.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (7 samples, 0.01%)</title><rect x="1470.2" y="653" width="0.2" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1473.23" y="663.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (6 samples, 0.01%)</title><rect x="1251.5" y="445" width="0.2" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1254.52" y="455.5" ></text>
+</g>
+<g >
+<title>__wake_up_common_lock (128 samples, 0.21%)</title><rect x="1242.3" y="237" width="3.4" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1245.28" y="247.5" ></text>
+</g>
+<g >
+<title>avc_has_perm_noaudit (20 samples, 0.03%)</title><rect x="1168.7" y="477" width="0.6" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1171.74" y="487.5" ></text>
+</g>
+<g >
+<title>__dev_queue_xmit (1,520 samples, 2.53%)</title><rect x="1128.0" y="509" width="40.0" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1130.96" y="519.5" >__d..</text>
+</g>
+<g >
+<title>sock_rfree (57 samples, 0.09%)</title><rect x="793.3" y="525" width="1.5" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="796.34" y="535.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb_one_core (13 samples, 0.02%)</title><rect x="795.2" y="189" width="0.4" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="798.21" y="199.5" ></text>
+</g>
+<g >
+<title>selinux_parse_skb.constprop.0 (17 samples, 0.03%)</title><rect x="1258.7" y="557" width="0.5" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1261.73" y="567.5" ></text>
+</g>
+<g >
+<title>__ip_finish_output (15 samples, 0.02%)</title><rect x="795.2" y="365" width="0.4" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="798.18" y="375.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (840 samples, 1.40%)</title><rect x="1430.5" y="685" width="22.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1433.55" y="695.5" >_..</text>
+</g>
+<g >
+<title>tachyon-pub (14,989 samples, 24.96%)</title><rect x="799.7" y="941" width="394.4" height="15.0" fill="rgb(230,94,94)" rx="2" ry="2" />
+<text  x="802.71" y="951.5" >tachyon-pub</text>
+</g>
+<g >
+<title>ip_queue_xmit (6 samples, 0.01%)</title><rect x="1171.2" y="637" width="0.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1174.21" y="647.5" ></text>
+</g>
+<g >
+<title>selinux_socket_sock_rcv_skb (29 samples, 0.05%)</title><rect x="1146.7" y="221" width="0.8" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1149.74" y="231.5" ></text>
+</g>
+<g >
+<title>skb_release_data (5 samples, 0.01%)</title><rect x="1525.7" y="381" width="0.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1528.67" y="391.5" ></text>
+</g>
+<g >
+<title>sockfd_lookup_light (22 samples, 0.04%)</title><rect x="1274.1" y="781" width="0.6" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1277.12" y="791.5" ></text>
+</g>
+<g >
+<title>tcp_send_mss (18 samples, 0.03%)</title><rect x="1176.7" y="685" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1179.69" y="695.5" ></text>
+</g>
+<g >
+<title>ip_finish_output (1,658 samples, 2.76%)</title><rect x="1214.7" y="605" width="43.7" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1217.73" y="615.5" >ip_f..</text>
+</g>
+<g >
+<title>__errno_location@plt (58 samples, 0.10%)</title><rect x="1284.8" y="845" width="1.5" height="15.0" fill="rgb(233,98,98)" rx="2" ry="2" />
+<text  x="1287.80" y="855.5" ></text>
+</g>
+<g >
+<title>ip_local_out (19 samples, 0.03%)</title><rect x="795.1" y="413" width="0.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.13" y="423.5" ></text>
+</g>
+<g >
+<title>tcp_mstamp_refresh (30 samples, 0.05%)</title><rect x="1526.2" y="669" width="0.8" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1529.22" y="679.5" ></text>
+</g>
+<g >
+<title>sockfd_lookup_light (32 samples, 0.05%)</title><rect x="1551.5" y="765" width="0.8" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1554.45" y="775.5" ></text>
+</g>
+<g >
+<title>ip_rcv (832 samples, 1.39%)</title><rect x="1227.2" y="397" width="21.8" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1230.15" y="407.5" >i..</text>
+</g>
+<g >
+<title>inet_recvmsg (18 samples, 0.03%)</title><rect x="1417.6" y="749" width="0.5" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1420.60" y="759.5" ></text>
+</g>
+<g >
+<title>clone3 (14,980 samples, 24.95%)</title><rect x="405.6" y="925" width="394.1" height="15.0" fill="rgb(224,85,85)" rx="2" ry="2" />
+<text  x="408.55" y="935.5" >clone3</text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (11 samples, 0.02%)</title><rect x="783.0" y="509" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="786.03" y="519.5" ></text>
+</g>
+<g >
+<title>tcp_push (2,183 samples, 3.64%)</title><rect x="1119.2" y="685" width="57.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1122.17" y="695.5" >tcp_push</text>
+</g>
+<g >
+<title>tcp_recvmsg (3,983 samples, 6.63%)</title><rect x="1422.7" y="717" width="104.8" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1425.73" y="727.5" >tcp_recvmsg</text>
+</g>
+<g >
+<title>nf_hook_slow (6 samples, 0.01%)</title><rect x="1125.0" y="557" width="0.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1128.01" y="567.5" ></text>
+</g>
+<g >
+<title>dst_release (20 samples, 0.03%)</title><rect x="1236.8" y="285" width="0.5" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1239.76" y="295.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (38 samples, 0.06%)</title><rect x="399.1" y="813" width="1.0" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="402.13" y="823.5" ></text>
+</g>
+<g >
+<title>tcp_wfree (26 samples, 0.04%)</title><rect x="1166.7" y="461" width="0.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1169.69" y="471.5" ></text>
+</g>
+<g >
+<title>do_epoll_wait (48 samples, 0.08%)</title><rect x="770.2" y="637" width="1.3" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="773.24" y="647.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb_core.constprop.0 (11 samples, 0.02%)</title><rect x="1226.8" y="397" width="0.3" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1229.84" y="407.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (11 samples, 0.02%)</title><rect x="1113.5" y="685" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1116.51" y="695.5" ></text>
+</g>
+<g >
+<title>__kfree_skb (11 samples, 0.02%)</title><rect x="1524.8" y="205" width="0.3" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1527.77" y="215.5" ></text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::route (4 samples, 0.01%)</title><rect x="1187.3" y="829" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1190.34" y="839.5" ></text>
+</g>
+<g >
+<title>import_single_range (104 samples, 0.17%)</title><rect x="1548.2" y="765" width="2.8" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1551.24" y="775.5" ></text>
+</g>
+<g >
+<title>sock_def_readable (8 samples, 0.01%)</title><rect x="1473.3" y="621" width="0.2" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1476.31" y="631.5" ></text>
+</g>
+<g >
+<title>__tcp_push_pending_frames (2,152 samples, 3.58%)</title><rect x="1208.8" y="717" width="56.7" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1211.84" y="727.5" >__tcp..</text>
+</g>
+<g >
+<title>main (28 samples, 0.05%)</title><rect x="1553.8" y="829" width="0.7" height="15.0" fill="rgb(71,184,184)" rx="2" ry="2" />
+<text  x="1556.77" y="839.5" ></text>
+</g>
+<g >
+<title>tachyon::RingSink&lt;16384ul&gt;::end_command (23 samples, 0.04%)</title><rect x="359.5" y="861" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="362.53" y="871.5" ></text>
+</g>
+<g >
+<title>__mod_timer (9 samples, 0.01%)</title><rect x="1175.8" y="589" width="0.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1178.77" y="599.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (14,989 samples, 24.96%)</title><rect x="799.7" y="893" width="394.4" height="15.0" fill="rgb(235,101,101)" rx="2" ry="2" />
+<text  x="802.71" y="903.5" >[libstdc++.so.6.0.33]</text>
+</g>
+<g >
+<title>tcp_stream_alloc_skb (226 samples, 0.38%)</title><rect x="1177.5" y="685" width="5.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1180.50" y="695.5" ></text>
+</g>
+<g >
+<title>__wake_up_sync_key (7 samples, 0.01%)</title><rect x="1241.6" y="237" width="0.2" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1244.60" y="247.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver (809 samples, 1.35%)</title><rect x="1227.2" y="381" width="21.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1230.23" y="391.5" >i..</text>
+</g>
+<g >
+<title>tcp_rate_skb_delivered (4 samples, 0.01%)</title><rect x="1241.2" y="269" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1244.23" y="279.5" ></text>
+</g>
+<g >
+<title>memcg_slab_post_alloc_hook (4 samples, 0.01%)</title><rect x="1271.5" y="685" width="0.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1274.49" y="695.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (19 samples, 0.03%)</title><rect x="1113.0" y="685" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1116.01" y="695.5" ></text>
+</g>
+<g >
+<title>__netif_rx (53 samples, 0.09%)</title><rect x="1255.3" y="509" width="1.4" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1258.31" y="519.5" ></text>
+</g>
+<g >
+<title>read_tsc (19 samples, 0.03%)</title><rect x="1245.9" y="269" width="0.5" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1248.89" y="279.5" ></text>
+</g>
+<g >
+<title>_mm_pause (114 samples, 0.19%)</title><rect x="1099.2" y="845" width="3.0" height="15.0" fill="rgb(85,197,197)" rx="2" ry="2" />
+<text  x="1102.17" y="855.5" ></text>
+</g>
+<g >
+<title>preempt_count_add (45 samples, 0.07%)</title><rect x="1499.7" y="685" width="1.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1502.72" y="695.5" ></text>
+</g>
+<g >
+<title>std::thread::_State_impl&lt;std::thread::_Invoker&lt;std::tuple&lt;tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}&gt; &gt; &gt;::_M_run (14,979 samples, 24.95%)</title><rect x="405.6" y="877" width="394.1" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="408.55" y="887.5" >std::thread::_State_impl&lt;std::thread::_Invoker&lt;std::t..</text>
+</g>
+<g >
+<title>_copy_from_iter (29 samples, 0.05%)</title><rect x="1117.0" y="685" width="0.7" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1119.96" y="695.5" ></text>
+</g>
+<g >
+<title>run (11,949 samples, 19.90%)</title><rect x="1275.6" y="861" width="314.4" height="15.0" fill="rgb(90,202,202)" rx="2" ry="2" />
+<text  x="1278.57" y="871.5" >run</text>
+</g>
+<g >
+<title>tachyon::SpscRing&lt;tachyon::Command, 512ul, tachyon::SpscTuning{true, true}&gt;::try_push (24 samples, 0.04%)</title><rect x="405.8" y="733" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="408.76" y="743.5" ></text>
+</g>
+<g >
+<title>ktime_get (5 samples, 0.01%)</title><rect x="1157.3" y="221" width="0.1" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1160.27" y="231.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (15 samples, 0.02%)</title><rect x="780.7" y="525" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="783.69" y="535.5" ></text>
+</g>
+<g >
+<title>void tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::stage&lt;tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}::operator()() const::{lambda()#1}&gt; (14,979 samples, 24.95%)</title><rect x="405.6" y="781" width="394.1" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="408.55" y="791.5" >void tachyon::Pipeline&lt;tachyon::net::TcpGateway, tach..</text>
+</g>
+<g >
+<title>tcp_check_space (38 samples, 0.06%)</title><rect x="1172.1" y="637" width="1.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1175.11" y="647.5" ></text>
+</g>
+<g >
+<title>try_charge_memcg (30 samples, 0.05%)</title><rect x="1273.1" y="685" width="0.8" height="15.0" fill="rgb(234,134,0)" rx="2" ry="2" />
+<text  x="1276.15" y="695.5" ></text>
+</g>
+<g >
+<title>tcp_rearm_rto (25 samples, 0.04%)</title><rect x="1174.7" y="621" width="0.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1177.71" y="631.5" ></text>
+</g>
+<g >
+<title>enqueue_to_backlog (48 samples, 0.08%)</title><rect x="1255.4" y="477" width="1.3" height="15.0" fill="rgb(248,148,0)" rx="2" ry="2" />
+<text  x="1258.44" y="487.5" ></text>
+</g>
+<g >
+<title>do_softirq.part.0 (1,304 samples, 2.17%)</title><rect x="1130.5" y="477" width="34.3" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1133.51" y="487.5" >do..</text>
+</g>
+<g >
+<title>__do_softirq (1,261 samples, 2.10%)</title><rect x="1221.4" y="509" width="33.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1224.39" y="519.5" >__..</text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (16 samples, 0.03%)</title><rect x="1202.4" y="733" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1205.39" y="743.5" ></text>
+</g>
+<g >
+<title>selinux_socket_recvmsg (27 samples, 0.04%)</title><rect x="1529.1" y="717" width="0.8" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1532.14" y="727.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (6 samples, 0.01%)</title><rect x="1524.0" y="237" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1526.98" y="247.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_disable_asynccancel (1,358 samples, 2.26%)</title><rect x="508.4" y="701" width="35.7" height="15.0" fill="rgb(228,91,91)" rx="2" ry="2" />
+<text  x="511.38" y="711.5" >__G..</text>
+</g>
+<g >
+<title>void tachyon::net::ReportPublisher::emit&lt;tachyon::net::Fill&gt; (5 samples, 0.01%)</title><rect x="1187.9" y="829" width="0.2" height="15.0" fill="rgb(206,206,61)" rx="2" ry="2" />
+<text  x="1190.95" y="839.5" ></text>
+</g>
+<g >
+<title>__sk_mem_raise_allocated (4 samples, 0.01%)</title><rect x="1241.9" y="237" width="0.1" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1244.86" y="247.5" ></text>
+</g>
+<g >
+<title>ip_rcv (62 samples, 0.10%)</title><rect x="1523.9" y="333" width="1.6" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.85" y="343.5" ></text>
+</g>
+<g >
+<title>__this_cpu_preempt_check (5 samples, 0.01%)</title><rect x="1248.7" y="365" width="0.2" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1251.73" y="375.5" ></text>
+</g>
+<g >
+<title>recv@plt (16 samples, 0.03%)</title><rect x="1556.6" y="845" width="0.4" height="15.0" fill="rgb(242,111,111)" rx="2" ry="2" />
+<text  x="1559.58" y="855.5" ></text>
+</g>
+<g >
+<title>dev_hard_start_xmit (96 samples, 0.16%)</title><rect x="1254.9" y="541" width="2.5" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1257.91" y="551.5" ></text>
+</g>
+<g >
+<title>tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::run_book (14,961 samples, 24.92%)</title><rect x="11.9" y="877" width="393.7" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="14.89" y="887.5" >tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::..</text>
+</g>
+<g >
+<title>ip_rcv_core (13 samples, 0.02%)</title><rect x="1248.5" y="381" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1251.55" y="391.5" ></text>
+</g>
+<g >
+<title>tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::run_gateway (14,979 samples, 24.95%)</title><rect x="405.6" y="749" width="394.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="408.55" y="759.5" >tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::..</text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (4 samples, 0.01%)</title><rect x="1112.0" y="669" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1114.96" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_current_mss (12 samples, 0.02%)</title><rect x="1176.8" y="669" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1179.84" y="679.5" ></text>
+</g>
+<g >
+<title>__ip_queue_xmit (1,772 samples, 2.95%)</title><rect x="1122.9" y="605" width="46.6" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1125.88" y="615.5" >__ip..</text>
+</g>
+<g >
+<title>_raw_spin_lock (7 samples, 0.01%)</title><rect x="1251.3" y="461" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1254.33" y="471.5" ></text>
+</g>
+<g >
+<title>__copy_skb_header (8 samples, 0.01%)</title><rect x="1261.2" y="637" width="0.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1264.23" y="647.5" ></text>
+</g>
+<g >
+<title>__tcp_transmit_skb (22 samples, 0.04%)</title><rect x="795.1" y="461" width="0.5" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="798.05" y="471.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (33 samples, 0.05%)</title><rect x="1427.1" y="701" width="0.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1430.13" y="711.5" ></text>
+</g>
+<g >
+<title>_copy_to_iter (52 samples, 0.09%)</title><rect x="791.7" y="477" width="1.4" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="794.71" y="487.5" ></text>
+</g>
+<g >
+<title>selinux_ip_postroute_compat (37 samples, 0.06%)</title><rect x="1168.3" y="525" width="1.0" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1171.32" y="535.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::RingSink&lt;16384ul&gt; &gt;::match (5 samples, 0.01%)</title><rect x="400.6" y="797" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="403.61" y="807.5" ></text>
+</g>
+<g >
+<title>security_socket_recvmsg (10 samples, 0.02%)</title><rect x="1418.1" y="749" width="0.2" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1421.08" y="759.5" ></text>
+</g>
+<g >
+<title>release_sock (7 samples, 0.01%)</title><rect x="1200.2" y="765" width="0.2" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1203.24" y="775.5" ></text>
+</g>
+<g >
+<title>__memmove_avx_unaligned_erms (72 samples, 0.12%)</title><rect x="10.0" y="877" width="1.9" height="15.0" fill="rgb(236,102,102)" rx="2" ry="2" />
+<text  x="13.00" y="887.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (4 samples, 0.01%)</title><rect x="1113.5" y="669" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1116.51" y="679.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (2,971 samples, 4.95%)</title><rect x="1196.6" y="845" width="78.2" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1199.63" y="855.5" >do_syscal..</text>
+</g>
+<g >
+<title>tcp_skb_entail (13 samples, 0.02%)</title><rect x="1177.2" y="685" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1180.16" y="695.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (86 samples, 0.14%)</title><rect x="1523.5" y="429" width="2.3" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1526.54" y="439.5" ></text>
+</g>
+<g >
+<title>__inet_lookup_established (86 samples, 0.14%)</title><rect x="1228.7" y="317" width="2.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1231.68" y="327.5" ></text>
+</g>
+<g >
+<title>sock_recvmsg (642 samples, 1.07%)</title><rect x="780.2" y="589" width="16.9" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="783.19" y="599.5" ></text>
+</g>
+<g >
+<title>__sk_mem_reduce_allocated (56 samples, 0.09%)</title><rect x="1520.0" y="669" width="1.5" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1523.04" y="679.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_enable_asynccancel (450 samples, 0.75%)</title><rect x="544.1" y="701" width="11.9" height="15.0" fill="rgb(228,91,91)" rx="2" ry="2" />
+<text  x="547.11" y="711.5" ></text>
+</g>
+<g >
+<title>tcp_data_ready (140 samples, 0.23%)</title><rect x="1242.0" y="285" width="3.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1244.97" y="295.5" ></text>
+</g>
+<g >
+<title>__tcp_select_window (7 samples, 0.01%)</title><rect x="1120.9" y="637" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1123.85" y="647.5" ></text>
+</g>
+<g >
+<title>tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}::operator() (14,979 samples, 24.95%)</title><rect x="405.6" y="797" width="394.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="408.55" y="807.5" >tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::..</text>
+</g>
+<g >
+<title>net_rx_action (80 samples, 0.13%)</title><rect x="1523.7" y="413" width="2.1" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="1526.69" y="423.5" ></text>
+</g>
+<g >
+<title>__this_cpu_preempt_check (5 samples, 0.01%)</title><rect x="1254.7" y="541" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1257.70" y="551.5" ></text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::on_idle (136 samples, 0.23%)</title><rect x="1190.5" y="877" width="3.6" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1193.53" y="887.5" ></text>
+</g>
+<g >
+<title>syscall_exit_to_user_mode (6 samples, 0.01%)</title><rect x="1398.4" y="797" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1401.37" y="807.5" ></text>
+</g>
+<g >
+<title>__wake_up_common_lock (7 samples, 0.01%)</title><rect x="1241.6" y="221" width="0.2" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1244.60" y="231.5" ></text>
+</g>
+<g >
+<title>tcp_send_mss (13 samples, 0.02%)</title><rect x="1266.6" y="733" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1269.60" y="743.5" ></text>
+</g>
+<g >
+<title>__sk_mem_schedule (4 samples, 0.01%)</title><rect x="1241.9" y="253" width="0.1" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1244.86" y="263.5" ></text>
+</g>
+<g >
+<title>tcp_v4_rcv (789 samples, 1.31%)</title><rect x="1227.7" y="333" width="20.8" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1230.71" y="343.5" ></text>
+</g>
+<g >
+<title>tachyon::SpscRing&lt;tachyon::Outbound, 16384ul, tachyon::SpscTuning{true, true}&gt;::try_push (23 samples, 0.04%)</title><rect x="359.5" y="813" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="362.53" y="823.5" ></text>
+</g>
+<g >
+<title>__libc_start_main@@GLIBC_2.34 (15,046 samples, 25.06%)</title><rect x="1194.1" y="909" width="395.9" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="1197.11" y="919.5" >__libc_start_main@@GLIBC_2.34</text>
+</g>
+<g >
+<title>tachyon-gw (14,980 samples, 24.95%)</title><rect x="405.6" y="941" width="394.1" height="15.0" fill="rgb(230,94,94)" rx="2" ry="2" />
+<text  x="408.55" y="951.5" >tachyon-gw</text>
+</g>
+<g >
+<title>tachyon::net::decode_frame (7 samples, 0.01%)</title><rect x="1283.6" y="797" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1286.59" y="807.5" ></text>
+</g>
+<g >
+<title>__wake_up_common_lock (24 samples, 0.04%)</title><rect x="1112.4" y="669" width="0.6" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1115.38" y="679.5" ></text>
+</g>
+<g >
+<title>copyout (78 samples, 0.13%)</title><rect x="1517.8" y="621" width="2.0" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1520.77" y="631.5" ></text>
+</g>
+<g >
+<title>sk_free (8 samples, 0.01%)</title><rect x="1167.2" y="445" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1170.16" y="455.5" ></text>
+</g>
+<g >
+<title>lock_sock_nested (1,462 samples, 2.43%)</title><rect x="1428.5" y="701" width="38.5" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1431.52" y="711.5" >loc..</text>
+</g>
+<g >
+<title>mod_timer (7 samples, 0.01%)</title><rect x="1265.0" y="653" width="0.2" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1268.02" y="663.5" ></text>
+</g>
+<g >
+<title>__do_softirq (1,256 samples, 2.09%)</title><rect x="1131.8" y="461" width="33.0" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1134.77" y="471.5" >__..</text>
+</g>
+<g >
+<title>handle_softirqs (1,259 samples, 2.10%)</title><rect x="1221.4" y="493" width="33.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1224.44" y="503.5" >ha..</text>
+</g>
+<g >
+<title>tcp_recvmsg (12 samples, 0.02%)</title><rect x="1530.5" y="733" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1533.51" y="743.5" ></text>
+</g>
+<g >
+<title>validate_xmit_skb (17 samples, 0.03%)</title><rect x="1257.7" y="541" width="0.4" height="15.0" fill="rgb(224,124,0)" rx="2" ry="2" />
+<text  x="1260.68" y="551.5" ></text>
+</g>
+<g >
+<title>epoll_wait@plt (19 samples, 0.03%)</title><rect x="501.7" y="717" width="0.5" height="15.0" fill="rgb(248,120,120)" rx="2" ry="2" />
+<text  x="504.67" y="727.5" ></text>
+</g>
+<g >
+<title>tcp_data_ready (8 samples, 0.01%)</title><rect x="1473.3" y="637" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1476.31" y="647.5" ></text>
+</g>
+<g >
+<title>ip_send_check (40 samples, 0.07%)</title><rect x="1124.0" y="557" width="1.0" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1126.96" y="567.5" ></text>
+</g>
+<g >
+<title>tcp_write_xmit (2,143 samples, 3.57%)</title><rect x="1209.1" y="701" width="56.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1212.08" y="711.5" >tcp_w..</text>
+</g>
+<g >
+<title>clone3 (14,989 samples, 24.96%)</title><rect x="799.7" y="925" width="394.4" height="15.0" fill="rgb(224,85,85)" rx="2" ry="2" />
+<text  x="802.71" y="935.5" >clone3</text>
+</g>
+<g >
+<title>sock_rfree (20 samples, 0.03%)</title><rect x="1501.3" y="701" width="0.6" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1504.33" y="711.5" ></text>
+</g>
+<g >
+<title>selinux_parse_skb.constprop.0 (6 samples, 0.01%)</title><rect x="1232.2" y="237" width="0.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1235.21" y="247.5" ></text>
+</g>
+<g >
+<title>tcp_schedule_loss_probe.part.0 (15 samples, 0.02%)</title><rect x="1175.6" y="637" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1178.61" y="647.5" ></text>
+</g>
+<g >
+<title>do_epoll_wait (1,683 samples, 2.80%)</title><rect x="714.0" y="621" width="44.2" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="716.96" y="631.5" >do_e..</text>
+</g>
+<g >
+<title>tachyon::RingSink&lt;16384ul&gt;::push (23 samples, 0.04%)</title><rect x="359.5" y="845" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="362.53" y="855.5" ></text>
+</g>
+<g >
+<title>tcp_sendmsg_locked (2,637 samples, 4.39%)</title><rect x="1114.1" y="701" width="69.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1117.12" y="711.5" >tcp_sen..</text>
+</g>
+<g >
+<title>skb_release_data (44 samples, 0.07%)</title><rect x="1154.0" y="205" width="1.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1157.01" y="215.5" ></text>
+</g>
+<g >
+<title>ip_rcv_core (13 samples, 0.02%)</title><rect x="1159.4" y="333" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1162.43" y="343.5" ></text>
+</g>
+<g >
+<title>tcp_rate_skb_sent (5 samples, 0.01%)</title><rect x="1175.4" y="637" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1178.40" y="647.5" ></text>
+</g>
+<g >
+<title>tcp_mstamp_refresh (27 samples, 0.04%)</title><rect x="1245.7" y="285" width="0.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1248.68" y="295.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (20 samples, 0.03%)</title><rect x="1428.0" y="701" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1431.00" y="711.5" ></text>
+</g>
+<g >
+<title>tcp_ack (146 samples, 0.24%)</title><rect x="1237.6" y="285" width="3.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1240.63" y="295.5" ></text>
+</g>
+<g >
+<title>check_preemption_disabled (22 samples, 0.04%)</title><rect x="1487.1" y="653" width="0.6" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1490.12" y="663.5" ></text>
+</g>
+<g >
+<title>(anonymous namespace)::LoadClient::receive (12 samples, 0.02%)</title><rect x="1194.1" y="877" width="0.3" height="15.0" fill="rgb(217,217,65)" rx="2" ry="2" />
+<text  x="1197.11" y="887.5" ></text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (14,980 samples, 24.95%)</title><rect x="405.6" y="893" width="394.1" height="15.0" fill="rgb(235,101,101)" rx="2" ry="2" />
+<text  x="408.55" y="903.5" >[libstdc++.so.6.0.33]</text>
+</g>
+<g >
+<title>__tcp_ack_snd_check (7 samples, 0.01%)</title><rect x="1149.7" y="237" width="0.2" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1152.69" y="247.5" ></text>
+</g>
+<g >
+<title>__napi_poll (969 samples, 1.61%)</title><rect x="1225.8" y="461" width="25.5" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1228.81" y="471.5" >_..</text>
+</g>
+<g >
+<title>drain (11 samples, 0.02%)</title><rect x="1553.5" y="845" width="0.3" height="15.0" fill="rgb(103,214,214)" rx="2" ry="2" />
+<text  x="1556.48" y="855.5" ></text>
+</g>
+<g >
+<title>sk_reset_timer (9 samples, 0.01%)</title><rect x="1175.8" y="621" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1178.77" y="631.5" ></text>
+</g>
+<g >
+<title>tcp_update_skb_after_send (5 samples, 0.01%)</title><rect x="1261.6" y="669" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1264.57" y="679.5" ></text>
+</g>
+<g >
+<title>skb_release_data (39 samples, 0.06%)</title><rect x="1239.5" y="253" width="1.0" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1242.49" y="263.5" ></text>
+</g>
+<g >
+<title>__copy_skb_header (9 samples, 0.01%)</title><rect x="1170.3" y="589" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1173.35" y="599.5" ></text>
+</g>
+<g >
+<title>std::atomic&lt;bool&gt;::load (42 samples, 0.07%)</title><rect x="502.2" y="717" width="1.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="505.17" y="727.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_established (8 samples, 0.01%)</title><rect x="795.3" y="77" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="798.29" y="87.5" ></text>
+</g>
+<g >
+<title>lock_sock_nested (49 samples, 0.08%)</title><rect x="1110.9" y="701" width="1.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1113.85" y="711.5" ></text>
+</g>
+<g >
+<title>copyin (4 samples, 0.01%)</title><rect x="1207.0" y="733" width="0.1" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1209.97" y="743.5" ></text>
+</g>
+<g >
+<title>ip_output (1,678 samples, 2.79%)</title><rect x="1125.3" y="573" width="44.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1128.30" y="583.5" >ip_o..</text>
+</g>
+<g >
+<title>__tcp_cleanup_rbuf (29 samples, 0.05%)</title><rect x="794.9" y="509" width="0.7" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="797.87" y="519.5" ></text>
+</g>
+<g >
+<title>__x64_sys_epoll_wait (2,254 samples, 3.75%)</title><rect x="710.9" y="637" width="59.3" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="713.93" y="647.5" >__x64_..</text>
+</g>
+<g >
+<title>kfree_skbmem (23 samples, 0.04%)</title><rect x="1153.4" y="205" width="0.6" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1156.40" y="215.5" ></text>
+</g>
+<g >
+<title>check_preemption_disabled (5 samples, 0.01%)</title><rect x="781.1" y="477" width="0.1" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="784.08" y="487.5" ></text>
+</g>
+<g >
+<title>security_socket_recvmsg (5 samples, 0.01%)</title><rect x="796.9" y="573" width="0.1" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="799.87" y="583.5" ></text>
+</g>
+<g >
+<title>__fget_light (20 samples, 0.03%)</title><rect x="1274.1" y="749" width="0.5" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1277.12" y="759.5" ></text>
+</g>
+<g >
+<title>check_preemption_disabled (5 samples, 0.01%)</title><rect x="1449.8" y="637" width="0.1" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1452.76" y="647.5" ></text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::on_message (79 samples, 0.13%)</title><rect x="1186.0" y="861" width="2.1" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1189.03" y="871.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;tachyon::RingSink&lt;16384ul&gt; &gt; (133 samples, 0.22%)</title><rect x="400.4" y="845" width="3.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="403.45" y="855.5" ></text>
+</g>
+<g >
+<title>void std::__invoke_impl&lt;void, tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}&gt; (14,979 samples, 24.95%)</title><rect x="405.6" y="813" width="394.1" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="408.55" y="823.5" >void std::__invoke_impl&lt;void, tachyon::Pipeline&lt;tachy..</text>
+</g>
+<g >
+<title>tcp_recvmsg_locked (938 samples, 1.56%)</title><rect x="1502.3" y="701" width="24.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1505.33" y="711.5" >t..</text>
+</g>
+<g >
+<title>(anonymous namespace)::LoadClient::receive (5 samples, 0.01%)</title><rect x="1282.7" y="829" width="0.2" height="15.0" fill="rgb(96,207,207)" rx="2" ry="2" />
+<text  x="1285.73" y="839.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (462 samples, 0.77%)</title><rect x="1473.8" y="685" width="12.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1476.78" y="695.5" ></text>
+</g>
+<g >
+<title>tachyon::net::FrameAssembler::next (12 samples, 0.02%)</title><rect x="1283.5" y="813" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1286.46" y="823.5" ></text>
+</g>
+<g >
+<title>ip_output (18 samples, 0.03%)</title><rect x="795.2" y="397" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.16" y="407.5" ></text>
+</g>
+<g >
+<title>__skb_datagram_iter (182 samples, 0.30%)</title><rect x="788.5" y="509" width="4.8" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="791.53" y="519.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_disable_asynccancel (33 samples, 0.05%)</title><rect x="1103.2" y="829" width="0.9" height="15.0" fill="rgb(228,91,91)" rx="2" ry="2" />
+<text  x="1106.25" y="839.5" ></text>
+</g>
+<g >
+<title>mutex_lock (52 samples, 0.09%)</title><rect x="756.7" y="605" width="1.4" height="15.0" fill="rgb(217,117,0)" rx="2" ry="2" />
+<text  x="759.74" y="615.5" ></text>
+</g>
+<g >
+<title>ip_local_out (1,817 samples, 3.03%)</title><rect x="1212.6" y="637" width="47.8" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1215.55" y="647.5" >ip_l..</text>
+</g>
+<g >
+<title>start_thread (14,989 samples, 24.96%)</title><rect x="799.7" y="909" width="394.4" height="15.0" fill="rgb(237,104,104)" rx="2" ry="2" />
+<text  x="802.71" y="919.5" >start_thread</text>
+</g>
+<g >
+<title>__kfree_skb (5 samples, 0.01%)</title><rect x="1524.4" y="221" width="0.1" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1527.40" y="231.5" ></text>
+</g>
+<g >
+<title>get (15 samples, 0.02%)</title><rect x="1556.2" y="829" width="0.4" height="15.0" fill="rgb(94,205,205)" rx="2" ry="2" />
+<text  x="1559.19" y="839.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock (6 samples, 0.01%)</title><rect x="1524.0" y="253" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1526.98" y="263.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (14 samples, 0.02%)</title><rect x="788.1" y="509" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="791.08" y="519.5" ></text>
+</g>
+<g >
+<title>debug_smp_processor_id (6 samples, 0.01%)</title><rect x="1449.7" y="653" width="0.2" height="15.0" fill="rgb(250,150,0)" rx="2" ry="2" />
+<text  x="1452.73" y="663.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (5,844 samples, 9.73%)</title><rect x="1398.5" y="797" width="153.8" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1401.53" y="807.5" >x64_sys_call</text>
+</g>
+<g >
+<title>napi_consume_skb (101 samples, 0.17%)</title><rect x="1251.7" y="461" width="2.7" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1254.73" y="471.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (21 samples, 0.03%)</title><rect x="1201.2" y="733" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1204.24" y="743.5" ></text>
+</g>
+<g >
+<title>tcp_ack (24 samples, 0.04%)</title><rect x="1524.6" y="221" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1527.61" y="231.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_space_adjust (36 samples, 0.06%)</title><rect x="1526.1" y="685" width="0.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1529.06" y="695.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (9 samples, 0.01%)</title><rect x="1169.5" y="605" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1172.53" y="615.5" ></text>
+</g>
+<g >
+<title>selinux_ip_postroute (56 samples, 0.09%)</title><rect x="1258.5" y="589" width="1.4" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1261.47" y="599.5" ></text>
+</g>
+<g >
+<title>kmem_cache_alloc_node (14 samples, 0.02%)</title><rect x="1271.6" y="701" width="0.4" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1274.62" y="711.5" ></text>
+</g>
+<g >
+<title>tcp_v4_rcv (798 samples, 1.33%)</title><rect x="1138.3" y="285" width="21.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1141.35" y="295.5" ></text>
+</g>
+<g >
+<title>sock_rfree (11 samples, 0.02%)</title><rect x="783.4" y="541" width="0.3" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="786.40" y="551.5" ></text>
+</g>
+<g >
+<title>netif_rx_internal (47 samples, 0.08%)</title><rect x="1165.3" y="445" width="1.3" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="1168.32" y="455.5" ></text>
+</g>
+<g >
+<title>clone3 (15,033 samples, 25.03%)</title><rect x="10.0" y="925" width="395.6" height="15.0" fill="rgb(224,85,85)" rx="2" ry="2" />
+<text  x="13.00" y="935.5" >clone3</text>
+</g>
+<g >
+<title>__fdget (22 samples, 0.04%)</title><rect x="712.9" y="621" width="0.6" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="715.91" y="631.5" ></text>
+</g>
+<g >
+<title>security_socket_recvmsg (68 samples, 0.11%)</title><rect x="1528.1" y="733" width="1.8" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1531.06" y="743.5" ></text>
+</g>
+<g >
+<title>__this_cpu_preempt_check (16 samples, 0.03%)</title><rect x="1465.3" y="669" width="0.4" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1468.31" y="679.5" ></text>
+</g>
+<g >
+<title>ip_queue_xmit (7 samples, 0.01%)</title><rect x="1261.8" y="685" width="0.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1264.83" y="695.5" ></text>
+</g>
+<g >
+<title>__pv_queued_spin_lock_slowpath (31 samples, 0.05%)</title><rect x="1142.7" y="253" width="0.8" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1145.72" y="263.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (14 samples, 0.02%)</title><rect x="1260.5" y="653" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1263.46" y="663.5" ></text>
+</g>
+<g >
+<title>should_failslab (5 samples, 0.01%)</title><rect x="1181.4" y="637" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1184.37" y="647.5" ></text>
+</g>
+<g >
+<title>do_softirq.part.0 (14 samples, 0.02%)</title><rect x="795.2" y="301" width="0.4" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="798.18" y="311.5" ></text>
+</g>
+<g >
+<title>tcp_queue_rcv (67 samples, 0.11%)</title><rect x="1246.4" y="285" width="1.8" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1249.41" y="295.5" ></text>
+</g>
+<g >
+<title>__tcp_send_ack.part.0 (26 samples, 0.04%)</title><rect x="794.9" y="477" width="0.7" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="797.95" y="487.5" ></text>
+</g>
+<g >
+<title>tcp_check_space (22 samples, 0.04%)</title><rect x="1147.8" y="253" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1150.82" y="263.5" ></text>
+</g>
+<g >
+<title>tcp_v4_do_rcv (128 samples, 0.21%)</title><rect x="1470.4" y="669" width="3.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1473.41" y="679.5" ></text>
+</g>
+<g >
+<title>tachyon::net::TcpGateway::handle_frame (10 samples, 0.02%)</title><rect x="773.2" y="701" width="0.2" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="776.16" y="711.5" ></text>
+</g>
+<g >
+<title>ip_queue_xmit (113 samples, 0.19%)</title><rect x="1523.1" y="605" width="2.9" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.06" y="615.5" ></text>
+</g>
+<g >
+<title>__lock_sock (8 samples, 0.01%)</title><rect x="780.5" y="525" width="0.2" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="783.48" y="535.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::Command, std::allocator&lt;tachyon::Command&gt; &gt;::size (20 samples, 0.03%)</title><rect x="1567.0" y="845" width="0.6" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1570.03" y="855.5" ></text>
+</g>
+<g >
+<title>main (34 samples, 0.06%)</title><rect x="1555.3" y="845" width="0.9" height="15.0" fill="rgb(71,184,184)" rx="2" ry="2" />
+<text  x="1558.29" y="855.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (7,678 samples, 12.79%)</title><rect x="1351.4" y="829" width="202.1" height="15.0" fill="rgb(245,145,0)" rx="2" ry="2" />
+<text  x="1354.43" y="839.5" >entry_SYSCALL_64_after_hwf..</text>
+</g>
+<g >
+<title>security_sock_rcv_skb (33 samples, 0.05%)</title><rect x="1146.6" y="237" width="0.9" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1149.64" y="247.5" ></text>
+</g>
+<g >
+<title>copyout (7 samples, 0.01%)</title><rect x="793.1" y="477" width="0.2" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="796.11" y="487.5" ></text>
+</g>
+<g >
+<title>mod_memcg_state (36 samples, 0.06%)</title><rect x="1181.9" y="637" width="0.9" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1184.90" y="647.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb (851 samples, 1.42%)</title><rect x="1226.7" y="429" width="22.4" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1229.68" y="439.5" >_..</text>
+</g>
+<g >
+<title>void tachyon::net::ReportPublisher::emit&lt;tachyon::net::Accepted&gt; (8 samples, 0.01%)</title><rect x="1187.4" y="829" width="0.3" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="1190.45" y="839.5" ></text>
+</g>
+<g >
+<title>tcp_mstamp_refresh (6 samples, 0.01%)</title><rect x="1473.5" y="637" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1476.54" y="647.5" ></text>
+</g>
+<g >
+<title>avc_has_perm (10 samples, 0.02%)</title><rect x="1147.2" y="173" width="0.3" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1150.22" y="183.5" ></text>
+</g>
+<g >
+<title>tcp_inbound_md5_hash (4 samples, 0.01%)</title><rect x="1232.7" y="317" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1235.65" y="327.5" ></text>
+</g>
+<g >
+<title>memcpy (7 samples, 0.01%)</title><rect x="359.9" y="797" width="0.2" height="15.0" fill="rgb(87,199,199)" rx="2" ry="2" />
+<text  x="362.87" y="807.5" ></text>
+</g>
+<g >
+<title>tachyon::net::TcpGateway::next (14,897 samples, 24.81%)</title><rect x="406.4" y="733" width="392.0" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="409.39" y="743.5" >tachyon::net::TcpGateway::next</text>
+</g>
+<g >
+<title>tcp_event_data_recv (10 samples, 0.02%)</title><rect x="1156.9" y="237" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1159.90" y="247.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (96 samples, 0.16%)</title><rect x="1452.7" y="669" width="2.5" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1455.68" y="679.5" ></text>
+</g>
+<g >
+<title>preempt_count_sub (30 samples, 0.05%)</title><rect x="1454.4" y="653" width="0.8" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1457.41" y="663.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (37 samples, 0.06%)</title><rect x="1165.6" y="413" width="1.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1168.58" y="423.5" ></text>
+</g>
+<g >
+<title>napi_consume_skb (5 samples, 0.01%)</title><rect x="1525.7" y="397" width="0.1" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1528.67" y="407.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (14 samples, 0.02%)</title><rect x="795.2" y="269" width="0.4" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="798.18" y="279.5" ></text>
+</g>
+<g >
+<title>sock_rfree (56 samples, 0.09%)</title><rect x="1520.0" y="685" width="1.5" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1523.04" y="695.5" ></text>
+</g>
+<g >
+<title>syscall_enter_from_user_mode (49 samples, 0.08%)</title><rect x="1197.2" y="829" width="1.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1200.24" y="839.5" ></text>
+</g>
+<g >
+<title>__tcp_transmit_skb (1,962 samples, 3.27%)</title><rect x="1210.2" y="685" width="51.6" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1213.18" y="695.5" >__tcp..</text>
+</g>
+<g >
+<title>tcp_poll (38 samples, 0.06%)</title><rect x="755.5" y="573" width="1.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="758.48" y="583.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_disable_asynccancel (32 samples, 0.05%)</title><rect x="773.4" y="685" width="0.9" height="15.0" fill="rgb(228,91,91)" rx="2" ry="2" />
+<text  x="776.42" y="695.5" ></text>
+</g>
+<g >
+<title>__wake_up_common_lock (19 samples, 0.03%)</title><rect x="781.9" y="509" width="0.5" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="784.87" y="519.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::RingSink&lt;16384ul&gt; &gt;::find_live (38 samples, 0.06%)</title><rect x="399.1" y="829" width="1.0" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="402.13" y="839.5" ></text>
+</g>
+<g >
+<title>__ip_queue_xmit (22 samples, 0.04%)</title><rect x="795.1" y="429" width="0.5" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="798.05" y="439.5" ></text>
+</g>
+<g >
+<title>tcp_data_queue (17 samples, 0.03%)</title><rect x="1241.5" y="285" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1244.52" y="295.5" ></text>
+</g>
+<g >
+<title>__ip_finish_output (1,648 samples, 2.74%)</title><rect x="1215.0" y="589" width="43.3" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1217.97" y="599.5" >__ip..</text>
+</g>
+<g >
+<title>ip_protocol_deliver_rcu (11 samples, 0.02%)</title><rect x="795.2" y="125" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.21" y="135.5" ></text>
+</g>
+<g >
+<title>tcp_recvmsg (630 samples, 1.05%)</title><rect x="780.3" y="557" width="16.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="783.29" y="567.5" ></text>
+</g>
+<g >
+<title>tcp_mstamp_refresh (35 samples, 0.06%)</title><rect x="795.9" y="509" width="0.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="798.87" y="519.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (5 samples, 0.01%)</title><rect x="1119.0" y="637" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1121.96" y="647.5" ></text>
+</g>
+<g >
+<title>inet_ehashfn (11 samples, 0.02%)</title><rect x="1230.7" y="301" width="0.2" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1233.65" y="311.5" ></text>
+</g>
+<g >
+<title>_copy_from_iter (26 samples, 0.04%)</title><rect x="1206.3" y="733" width="0.6" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1209.26" y="743.5" ></text>
+</g>
+<g >
+<title>operator* (15 samples, 0.02%)</title><rect x="1556.2" y="845" width="0.4" height="15.0" fill="rgb(101,211,211)" rx="2" ry="2" />
+<text  x="1559.19" y="855.5" ></text>
+</g>
+<g >
+<title>__wake_up_sync_key (128 samples, 0.21%)</title><rect x="1242.3" y="253" width="3.4" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1245.28" y="263.5" ></text>
+</g>
+<g >
+<title>raw_local_deliver (4 samples, 0.01%)</title><rect x="1138.1" y="285" width="0.1" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1141.06" y="295.5" ></text>
+</g>
+<g >
+<title>sk_forced_mem_schedule (13 samples, 0.02%)</title><rect x="1117.8" y="685" width="0.3" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1120.77" y="695.5" ></text>
+</g>
+<g >
+<title>__check_object_size (11 samples, 0.02%)</title><rect x="1116.6" y="685" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1119.64" y="695.5" ></text>
+</g>
+<g >
+<title>tcp_sendmsg (2,799 samples, 4.66%)</title><rect x="1200.4" y="765" width="73.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1203.42" y="775.5" >tcp_send..</text>
+</g>
+<g >
+<title>tcp_update_skb_after_send (4 samples, 0.01%)</title><rect x="1176.4" y="637" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1179.40" y="647.5" ></text>
+</g>
+<g >
+<title>__napi_poll (71 samples, 0.12%)</title><rect x="1523.8" y="397" width="1.9" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1526.80" y="407.5" ></text>
+</g>
+<g >
+<title>avc_lookup (8 samples, 0.01%)</title><rect x="1259.5" y="509" width="0.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1262.49" y="519.5" ></text>
+</g>
+<g >
+<title>std::__atomic_base&lt;unsigned long&gt;::load (880 samples, 1.47%)</title><rect x="375.6" y="845" width="23.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="378.64" y="855.5" >s..</text>
+</g>
+<g >
+<title>skb_free_head (6 samples, 0.01%)</title><rect x="1254.2" y="429" width="0.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1257.23" y="439.5" ></text>
+</g>
+<g >
+<title>main (11,962 samples, 19.92%)</title><rect x="1275.2" y="877" width="314.8" height="15.0" fill="rgb(219,79,79)" rx="2" ry="2" />
+<text  x="1278.23" y="887.5" >main</text>
+</g>
+<g >
+<title>__netif_receive_skb (63 samples, 0.10%)</title><rect x="1523.8" y="365" width="1.7" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1526.82" y="375.5" ></text>
+</g>
+<g >
+<title>skb_release_data (58 samples, 0.10%)</title><rect x="1163.2" y="397" width="1.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1166.16" y="407.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::RingSink&lt;16384ul&gt; &gt;::add_limit (10 samples, 0.02%)</title><rect x="400.6" y="813" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="403.58" y="823.5" ></text>
+</g>
+<g >
+<title>kmem_cache_alloc_node (17 samples, 0.03%)</title><rect x="1271.0" y="685" width="0.5" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1274.04" y="695.5" ></text>
+</g>
+<g >
+<title>copyout (6 samples, 0.01%)</title><rect x="1519.9" y="637" width="0.1" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1522.85" y="647.5" ></text>
+</g>
+<g >
+<title>preempt_count_add (75 samples, 0.12%)</title><rect x="1484.0" y="669" width="1.9" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1486.96" y="679.5" ></text>
+</g>
+<g >
+<title>avc_has_perm (10 samples, 0.02%)</title><rect x="1232.4" y="221" width="0.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1235.36" y="231.5" ></text>
+</g>
+<g >
+<title>tcp_add_backlog (23 samples, 0.04%)</title><rect x="1145.9" y="269" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1148.87" y="279.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (384 samples, 0.64%)</title><rect x="1455.2" y="669" width="10.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1458.20" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_stream_alloc_skb (262 samples, 0.44%)</title><rect x="1267.0" y="733" width="6.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1270.04" y="743.5" ></text>
+</g>
+<g >
+<title>loopback_xmit (82 samples, 0.14%)</title><rect x="1165.2" y="477" width="2.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1168.21" y="487.5" ></text>
+</g>
+<g >
+<title>sock_put (5 samples, 0.01%)</title><rect x="1231.6" y="317" width="0.1" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1234.60" y="327.5" ></text>
+</g>
+<g >
+<title>ip_finish_output (1,602 samples, 2.67%)</title><rect x="1126.0" y="557" width="42.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1129.01" y="567.5" >ip_..</text>
+</g>
+<g >
+<title>std::thread::_Invoker&lt;std::tuple&lt;tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}&gt; &gt;::operator() (14,979 samples, 24.95%)</title><rect x="405.6" y="861" width="394.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="408.55" y="871.5" >std::thread::_Invoker&lt;std::tuple&lt;tachyon::Pipeline&lt;ta..</text>
+</g>
+<g >
+<title>cubictcp_cwnd_event (18 samples, 0.03%)</title><rect x="1122.3" y="621" width="0.4" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1125.27" y="631.5" ></text>
+</g>
+<g >
+<title>inet_recvmsg (4,105 samples, 6.84%)</title><rect x="1420.0" y="733" width="108.1" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1423.05" y="743.5" >inet_recvmsg</text>
+</g>
+<g >
+<title>__mod_timer (6 samples, 0.01%)</title><rect x="1264.3" y="621" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1267.25" y="631.5" ></text>
+</g>
+<g >
+<title>__sys_recvfrom (705 samples, 1.17%)</title><rect x="779.4" y="605" width="18.6" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="782.42" y="615.5" ></text>
+</g>
+<g >
+<title>__fdget (1,097 samples, 1.83%)</title><rect x="721.9" y="605" width="28.9" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="724.91" y="615.5" >__..</text>
+</g>
+<g >
+<title>avc_lookup (6 samples, 0.01%)</title><rect x="1232.5" y="189" width="0.1" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1235.47" y="199.5" ></text>
+</g>
+<g >
+<title>sockfd_lookup_light (34 samples, 0.06%)</title><rect x="797.1" y="589" width="0.9" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="800.08" y="599.5" ></text>
+</g>
+<g >
+<title>__virt_addr_valid (8 samples, 0.01%)</title><rect x="1116.7" y="669" width="0.2" height="15.0" fill="rgb(224,124,0)" rx="2" ry="2" />
+<text  x="1119.69" y="679.5" ></text>
+</g>
+<g >
+<title>mutex_unlock (9 samples, 0.01%)</title><rect x="770.0" y="621" width="0.2" height="15.0" fill="rgb(217,117,0)" rx="2" ry="2" />
+<text  x="773.00" y="631.5" ></text>
+</g>
+<g >
+<title>ep_item_poll.isra.0 (125 samples, 0.21%)</title><rect x="753.3" y="605" width="3.3" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="756.27" y="615.5" ></text>
+</g>
+<g >
+<title>__netif_receive_skb (887 samples, 1.48%)</title><rect x="1136.9" y="381" width="23.3" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1139.88" y="391.5" >_..</text>
+</g>
+<g >
+<title>net_rx_action (14 samples, 0.02%)</title><rect x="795.2" y="253" width="0.4" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="798.18" y="263.5" ></text>
+</g>
+<g >
+<title>sk_reset_timer (5 samples, 0.01%)</title><rect x="1149.7" y="205" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1152.74" y="215.5" ></text>
+</g>
+<g >
+<title>ip_protocol_deliver_rcu (801 samples, 1.33%)</title><rect x="1227.4" y="349" width="21.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1230.39" y="359.5" ></text>
+</g>
+<g >
+<title>__memset (9 samples, 0.01%)</title><rect x="1180.8" y="637" width="0.3" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1183.82" y="647.5" ></text>
+</g>
+<g >
+<title>avc_has_perm_noaudit (9 samples, 0.01%)</title><rect x="1232.4" y="205" width="0.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1235.39" y="215.5" ></text>
+</g>
+<g >
+<title>__memset (8 samples, 0.01%)</title><rect x="1180.5" y="653" width="0.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1183.50" y="663.5" ></text>
+</g>
+<g >
+<title>__slab_free (6 samples, 0.01%)</title><rect x="1524.8" y="157" width="0.2" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1527.82" y="167.5" ></text>
+</g>
+<g >
+<title>kmalloc_reserve (28 samples, 0.05%)</title><rect x="1270.9" y="701" width="0.7" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1273.88" y="711.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (35 samples, 0.06%)</title><rect x="772.0" y="669" width="1.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="775.03" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_update_skb_after_send (12 samples, 0.02%)</title><rect x="1170.8" y="621" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1173.82" y="631.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (14 samples, 0.02%)</title><rect x="795.2" y="317" width="0.4" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="798.18" y="327.5" ></text>
+</g>
+<g >
+<title>syscall_enter_from_user_mode (1,698 samples, 2.83%)</title><rect x="1353.7" y="797" width="44.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1356.69" y="807.5" >sysc..</text>
+</g>
+<g >
+<title>ip_protocol_deliver_rcu (58 samples, 0.10%)</title><rect x="1523.9" y="285" width="1.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.88" y="295.5" ></text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::maker_filled (7 samples, 0.01%)</title><rect x="1187.2" y="829" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1190.16" y="839.5" ></text>
+</g>
+<g >
+<title>__virt_addr_valid (8 samples, 0.01%)</title><rect x="1206.0" y="717" width="0.2" height="15.0" fill="rgb(224,124,0)" rx="2" ry="2" />
+<text  x="1208.97" y="727.5" ></text>
+</g>
+<g >
+<title>inet_recvmsg (631 samples, 1.05%)</title><rect x="780.3" y="573" width="16.6" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="783.27" y="583.5" ></text>
+</g>
+<g >
+<title>tcp_mstamp_refresh (4 samples, 0.01%)</title><rect x="1525.2" y="221" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1528.25" y="231.5" ></text>
+</g>
+<g >
+<title>netif_skb_features (7 samples, 0.01%)</title><rect x="1257.8" y="525" width="0.2" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="1260.78" y="535.5" ></text>
+</g>
+<g >
+<title>tachyon::LatencyClock::now_ns (844 samples, 1.41%)</title><rect x="1567.8" y="829" width="22.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1570.77" y="839.5" >t..</text>
+</g>
+<g >
+<title>_raw_spin_lock_irqsave (11 samples, 0.02%)</title><rect x="1242.4" y="221" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1245.39" y="231.5" ></text>
+</g>
+<g >
+<title>__tcp_ack_snd_check (9 samples, 0.01%)</title><rect x="1236.5" y="285" width="0.2" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1239.47" y="295.5" ></text>
+</g>
+<g >
+<title>start_thread (15,033 samples, 25.03%)</title><rect x="10.0" y="909" width="395.6" height="15.0" fill="rgb(237,104,104)" rx="2" ry="2" />
+<text  x="13.00" y="919.5" >start_thread</text>
+</g>
+<g >
+<title>tachyon::RingSink&lt;16384ul&gt;::push_raw (23 samples, 0.04%)</title><rect x="359.5" y="829" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="362.53" y="839.5" ></text>
+</g>
+<g >
+<title>tcp_push (11 samples, 0.02%)</title><rect x="1202.9" y="749" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1205.92" y="759.5" ></text>
+</g>
+<g >
+<title>send_due (377 samples, 0.63%)</title><rect x="1557.0" y="845" width="9.9" height="15.0" fill="rgb(95,206,206)" rx="2" ry="2" />
+<text  x="1560.00" y="855.5" ></text>
+</g>
+<g >
+<title>__fdget (476 samples, 0.79%)</title><rect x="1535.0" y="733" width="12.5" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1537.95" y="743.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_charge_skmem (66 samples, 0.11%)</title><rect x="1272.2" y="701" width="1.7" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1275.20" y="711.5" ></text>
+</g>
+<g >
+<title>__kfree_skb (68 samples, 0.11%)</title><rect x="1153.4" y="221" width="1.8" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1156.40" y="231.5" ></text>
+</g>
+<g >
+<title>kmem_cache_free (6 samples, 0.01%)</title><rect x="1524.8" y="173" width="0.2" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1527.82" y="183.5" ></text>
+</g>
+<g >
+<title>__wake_up (24 samples, 0.04%)</title><rect x="1112.4" y="685" width="0.6" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1115.38" y="695.5" ></text>
+</g>
+<g >
+<title>__sys_recvfrom (5,585 samples, 9.30%)</title><rect x="1401.3" y="765" width="146.9" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1404.29" y="775.5" >__sys_recvfrom</text>
+</g>
+<g >
+<title>tcp_release_cb (14 samples, 0.02%)</title><rect x="1500.9" y="685" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1503.91" y="695.5" ></text>
+</g>
+<g >
+<title>sockfd_lookup_light (70 samples, 0.12%)</title><rect x="1183.6" y="733" width="1.8" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1186.61" y="743.5" ></text>
+</g>
+<g >
+<title>syscall_enter_from_user_mode (61 samples, 0.10%)</title><rect x="777.8" y="637" width="1.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="780.77" y="647.5" ></text>
+</g>
+<g >
+<title>ip_finish_output (16 samples, 0.03%)</title><rect x="795.2" y="381" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.16" y="391.5" ></text>
+</g>
+<g >
+<title>netlbl_enabled (5 samples, 0.01%)</title><rect x="1213.3" y="589" width="0.2" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="1216.34" y="599.5" ></text>
+</g>
+<g >
+<title>__mod_timer (4 samples, 0.01%)</title><rect x="1236.6" y="221" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1239.57" y="231.5" ></text>
+</g>
+<g >
+<title>__pv_queued_spin_lock_slowpath (6 samples, 0.01%)</title><rect x="1111.7" y="669" width="0.2" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1114.72" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_established (515 samples, 0.86%)</title><rect x="1234.9" y="301" width="13.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1237.89" y="311.5" ></text>
+</g>
+<g >
+<title>sock_poll (62 samples, 0.10%)</title><rect x="754.9" y="589" width="1.7" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="757.93" y="599.5" ></text>
+</g>
+<g >
+<title>skb_page_frag_refill (36 samples, 0.06%)</title><rect x="1118.1" y="669" width="1.0" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1121.14" y="679.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (1,351 samples, 2.25%)</title><rect x="1219.2" y="541" width="35.5" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1222.15" y="551.5" >__l..</text>
+</g>
+<g >
+<title>__tcp_transmit_skb (115 samples, 0.19%)</title><rect x="1523.0" y="621" width="3.0" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1526.01" y="631.5" ></text>
+</g>
+<g >
+<title>__tcp_push_pending_frames (2,176 samples, 3.62%)</title><rect x="1119.3" y="669" width="57.3" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1122.30" y="679.5" >__tcp_..</text>
+</g>
+<g >
+<title>tcp_v4_do_rcv (445 samples, 0.74%)</title><rect x="1147.6" y="269" width="11.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1150.56" y="279.5" ></text>
+</g>
+<g >
+<title>ip_output (1,748 samples, 2.91%)</title><rect x="1214.2" y="621" width="46.0" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1217.23" y="631.5" >ip_o..</text>
+</g>
+<g >
+<title>tcp_filter (39 samples, 0.06%)</title><rect x="1146.5" y="269" width="1.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1149.48" y="279.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (2,987 samples, 4.97%)</title><rect x="1196.6" y="861" width="78.6" height="15.0" fill="rgb(245,145,0)" rx="2" ry="2" />
+<text  x="1199.63" y="871.5" >entry_SYS..</text>
+</g>
+<g >
+<title>__release_sock (4 samples, 0.01%)</title><rect x="1112.3" y="685" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1115.27" y="695.5" ></text>
+</g>
+<g >
+<title>kmem_cache_alloc_node (10 samples, 0.02%)</title><rect x="1181.5" y="653" width="0.3" height="15.0" fill="rgb(220,120,0)" rx="2" ry="2" />
+<text  x="1184.50" y="663.5" ></text>
+</g>
+<g >
+<title>read_tsc (4 samples, 0.01%)</title><rect x="1525.2" y="205" width="0.2" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1528.25" y="215.5" ></text>
+</g>
+<g >
+<title>avc_has_perm (21 samples, 0.03%)</title><rect x="1259.2" y="541" width="0.5" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1262.18" y="551.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (7 samples, 0.01%)</title><rect x="787.9" y="509" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="790.90" y="519.5" ></text>
+</g>
+<g >
+<title>selinux_socket_recvmsg (25 samples, 0.04%)</title><rect x="1529.9" y="733" width="0.6" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1532.85" y="743.5" ></text>
+</g>
+<g >
+<title>__rcu_read_unlock (8 samples, 0.01%)</title><rect x="1215.7" y="573" width="0.2" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1218.73" y="583.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::RingSink&lt;16384ul&gt; &gt;::remove_resting (4 samples, 0.01%)</title><rect x="400.1" y="829" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="403.13" y="839.5" ></text>
+</g>
+<g >
+<title>__kfree_skb (41 samples, 0.07%)</title><rect x="1239.4" y="269" width="1.1" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1242.44" y="279.5" ></text>
+</g>
+<g >
+<title>tcp_v4_rcv (11 samples, 0.02%)</title><rect x="795.2" y="109" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="798.21" y="119.5" ></text>
+</g>
+<g >
+<title>__release_sock (151 samples, 0.25%)</title><rect x="1469.8" y="685" width="4.0" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1472.81" y="695.5" ></text>
+</g>
+<g >
+<title>__this_cpu_preempt_check (10 samples, 0.02%)</title><rect x="1499.1" y="669" width="0.3" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1502.14" y="679.5" ></text>
+</g>
+<g >
+<title>skb_clone (27 samples, 0.04%)</title><rect x="1169.9" y="621" width="0.7" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1172.87" y="631.5" ></text>
+</g>
+<g >
+<title>sk_forced_mem_schedule (61 samples, 0.10%)</title><rect x="1181.8" y="669" width="1.6" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1184.84" y="679.5" ></text>
+</g>
+<g >
+<title>std::span&lt;std::byte, 18446744073709551615ul&gt;::subspan (17 samples, 0.03%)</title><rect x="1283.8" y="813" width="0.5" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1286.80" y="823.5" ></text>
+</g>
+<g >
+<title>net_rx_action (1,196 samples, 1.99%)</title><rect x="1133.3" y="429" width="31.5" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="1136.32" y="439.5" >ne..</text>
+</g>
+<g >
+<title>do_syscall_64 (2,994 samples, 4.99%)</title><rect x="1107.0" y="797" width="78.8" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1110.01" y="807.5" >do_syscal..</text>
+</g>
+<g >
+<title>check_preemption_disabled (18 samples, 0.03%)</title><rect x="1453.9" y="653" width="0.5" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1456.94" y="663.5" ></text>
+</g>
+<g >
+<title>ktime_get (7 samples, 0.01%)</title><rect x="796.0" y="493" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="798.97" y="503.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (4 samples, 0.01%)</title><rect x="1265.1" y="621" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1268.10" y="631.5" ></text>
+</g>
+<g >
+<title>mem_cgroup_charge_skmem (60 samples, 0.10%)</title><rect x="1181.8" y="653" width="1.6" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1184.84" y="663.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::insert (92 samples, 0.15%)</title><rect x="1188.1" y="845" width="2.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1191.11" y="855.5" ></text>
+</g>
+<g >
+<title>tcp_ack_update_rtt (9 samples, 0.01%)</title><rect x="1240.8" y="269" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1243.78" y="279.5" ></text>
+</g>
+<g >
+<title>selinux_xfrm_sock_rcv_skb (10 samples, 0.02%)</title><rect x="1232.4" y="237" width="0.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1235.36" y="247.5" ></text>
+</g>
+<g >
+<title>__put_user_nocheck_4 (10 samples, 0.02%)</title><rect x="713.5" y="621" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="716.54" y="631.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_hyperv_stimer0 (4 samples, 0.01%)</title><rect x="1102.1" y="829" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1105.07" y="839.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (9 samples, 0.01%)</title><rect x="1513.7" y="669" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1516.69" y="679.5" ></text>
+</g>
+<g >
+<title>kmalloc_reserve (30 samples, 0.05%)</title><rect x="1180.7" y="653" width="0.8" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1183.71" y="663.5" ></text>
+</g>
+<g >
+<title>net_rx_action (1,202 samples, 2.00%)</title><rect x="1222.9" y="477" width="31.7" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="1225.94" y="487.5" >ne..</text>
+</g>
+<g >
+<title>start_thread (14,980 samples, 24.95%)</title><rect x="405.6" y="909" width="394.1" height="15.0" fill="rgb(237,104,104)" rx="2" ry="2" />
+<text  x="408.55" y="919.5" >start_thread</text>
+</g>
+<g >
+<title>__rcu_read_unlock (44 samples, 0.07%)</title><rect x="749.6" y="589" width="1.2" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="752.61" y="599.5" ></text>
+</g>
+<g >
+<title>tcp_established_options (4 samples, 0.01%)</title><rect x="1261.4" y="669" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1264.44" y="679.5" ></text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::flush (3,159 samples, 5.26%)</title><rect x="1102.9" y="845" width="83.1" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1105.91" y="855.5" >tachyon::..</text>
+</g>
+<g >
+<title>mod_timer (4 samples, 0.01%)</title><rect x="1174.8" y="605" width="0.1" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1177.77" y="615.5" ></text>
+</g>
+<g >
+<title>__sk_mem_reduce_allocated (4 samples, 0.01%)</title><rect x="1525.1" y="189" width="0.1" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1528.06" y="199.5" ></text>
+</g>
+<g >
+<title>tcp_send_delayed_ack (5 samples, 0.01%)</title><rect x="1149.7" y="221" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1152.74" y="231.5" ></text>
+</g>
+<g >
+<title>tcp_tso_segs (7 samples, 0.01%)</title><rect x="1265.2" y="685" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1268.23" y="695.5" ></text>
+</g>
+<g >
+<title>syscall_exit_to_user_mode (4 samples, 0.01%)</title><rect x="1274.8" y="845" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1277.81" y="855.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (7 samples, 0.01%)</title><rect x="1185.8" y="797" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1188.84" y="807.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver_finish (58 samples, 0.10%)</title><rect x="1523.9" y="301" width="1.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.88" y="311.5" ></text>
+</g>
+<g >
+<title>tcp_data_queue (8 samples, 0.01%)</title><rect x="1156.3" y="237" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1159.29" y="247.5" ></text>
+</g>
+<g >
+<title>__ip_queue_xmit (111 samples, 0.18%)</title><rect x="1523.1" y="589" width="2.9" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1526.09" y="599.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (11 samples, 0.02%)</title><rect x="1514.0" y="653" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1517.01" y="663.5" ></text>
+</g>
+<g >
+<title>__x64_sys_sendto (7 samples, 0.01%)</title><rect x="1197.1" y="829" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1200.05" y="839.5" ></text>
+</g>
+<g >
+<title>tachyon::net::FrameAssembler::next (5 samples, 0.01%)</title><rect x="773.0" y="701" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="776.03" y="711.5" ></text>
+</g>
+<g >
+<title>preempt_count_sub (11 samples, 0.02%)</title><rect x="1465.7" y="669" width="0.3" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1468.73" y="679.5" ></text>
+</g>
+<g >
+<title>tachyon::LatencyClock::now_ns (852 samples, 1.42%)</title><rect x="1567.6" y="845" width="22.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1570.56" y="855.5" >t..</text>
+</g>
+<g >
+<title>[libstdc++.so.6.0.33] (15,033 samples, 25.03%)</title><rect x="10.0" y="893" width="395.6" height="15.0" fill="rgb(235,101,101)" rx="2" ry="2" />
+<text  x="13.00" y="903.5" >[libstdc++.so.6.0.33]</text>
+</g>
+<g >
+<title>fput (11 samples, 0.02%)</title><rect x="1185.5" y="749" width="0.3" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1188.50" y="759.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (118 samples, 0.20%)</title><rect x="400.8" y="813" width="3.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="403.84" y="823.5" ></text>
+</g>
+<g >
+<title>__sk_mem_reclaim (4 samples, 0.01%)</title><rect x="1525.1" y="205" width="0.1" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1528.06" y="215.5" ></text>
+</g>
+<g >
+<title>tcp_try_rmem_schedule (4 samples, 0.01%)</title><rect x="1156.4" y="221" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1159.40" y="231.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (90 samples, 0.15%)</title><rect x="1523.5" y="477" width="2.3" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1526.46" y="487.5" ></text>
+</g>
+<g >
+<title>preempt_count_add (5 samples, 0.01%)</title><rect x="1202.3" y="717" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1205.26" y="727.5" ></text>
+</g>
+<g >
+<title>__mod_timer (7 samples, 0.01%)</title><rect x="1265.0" y="637" width="0.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1268.02" y="647.5" ></text>
+</g>
+<g >
+<title>sk_free (12 samples, 0.02%)</title><rect x="1257.1" y="493" width="0.3" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1260.10" y="503.5" ></text>
+</g>
+<g >
+<title>preempt_count_sub (4 samples, 0.01%)</title><rect x="1164.8" y="477" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1167.82" y="487.5" ></text>
+</g>
+<g >
+<title>skb_copy_datagram_iter (216 samples, 0.36%)</title><rect x="1514.4" y="685" width="5.6" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1517.35" y="695.5" ></text>
+</g>
+<g >
+<title>preempt_count_add (37 samples, 0.06%)</title><rect x="1466.0" y="685" width="1.0" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1469.02" y="695.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (12 samples, 0.02%)</title><rect x="1162.1" y="397" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1165.06" y="407.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock (8 samples, 0.01%)</title><rect x="1231.3" y="317" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1234.28" y="327.5" ></text>
+</g>
+<g >
+<title>ip_queue_xmit (1,875 samples, 3.12%)</title><rect x="1211.6" y="669" width="49.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1214.58" y="679.5" >ip_q..</text>
+</g>
+<g >
+<title>__kfree_skb (33 samples, 0.05%)</title><rect x="1472.3" y="621" width="0.9" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1475.33" y="631.5" ></text>
+</g>
+<g >
+<title>size (4 samples, 0.01%)</title><rect x="1566.9" y="845" width="0.1" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="1569.92" y="855.5" ></text>
+</g>
+<g >
+<title>selinux_ip_output (20 samples, 0.03%)</title><rect x="1213.5" y="605" width="0.5" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1216.50" y="615.5" ></text>
+</g>
+<g >
+<title>read_tsc (24 samples, 0.04%)</title><rect x="1526.4" y="653" width="0.6" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1529.38" y="663.5" ></text>
+</g>
+<g >
+<title>__list_del_entry_valid_or_report (4 samples, 0.01%)</title><rect x="1171.0" y="605" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1174.03" y="615.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;tachyon::RingSink&lt;16384ul&gt; &gt; (195 samples, 0.32%)</title><rect x="398.8" y="861" width="5.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="401.82" y="871.5" ></text>
+</g>
+<g >
+<title>__ip_queue_xmit (1,850 samples, 3.08%)</title><rect x="1211.7" y="653" width="48.7" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1214.71" y="663.5" >__ip..</text>
+</g>
+<g >
+<title>sk_filter_trim_cap (28 samples, 0.05%)</title><rect x="1231.9" y="301" width="0.8" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1234.92" y="311.5" ></text>
+</g>
+<g >
+<title>__dev_queue_xmit (1,557 samples, 2.59%)</title><rect x="1217.2" y="557" width="40.9" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1220.18" y="567.5" >__d..</text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (17 samples, 0.03%)</title><rect x="782.9" y="525" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="785.92" y="535.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_established (121 samples, 0.20%)</title><rect x="1470.6" y="653" width="3.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1473.59" y="663.5" ></text>
+</g>
+<g >
+<title>ip_finish_output2 (15 samples, 0.02%)</title><rect x="795.2" y="349" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.18" y="359.5" ></text>
+</g>
+<g >
+<title>__memset (10 samples, 0.02%)</title><rect x="1270.6" y="701" width="0.3" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1273.62" y="711.5" ></text>
+</g>
+<g >
+<title>sock_recvmsg (4,275 samples, 7.12%)</title><rect x="1418.3" y="749" width="112.5" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1421.34" y="759.5" >sock_recvmsg</text>
+</g>
+<g >
+<title>__tcp_transmit_skb (1,905 samples, 3.17%)</title><rect x="1121.0" y="637" width="50.2" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1124.04" y="647.5" >__tcp..</text>
+</g>
+<g >
+<title>get (9 samples, 0.01%)</title><rect x="1566.6" y="813" width="0.2" height="15.0" fill="rgb(94,205,205)" rx="2" ry="2" />
+<text  x="1569.61" y="823.5" ></text>
+</g>
+<g >
+<title>__fget_light (69 samples, 0.11%)</title><rect x="1183.6" y="701" width="1.8" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1186.63" y="711.5" ></text>
+</g>
+<g >
+<title>tcp_try_rmem_schedule (4 samples, 0.01%)</title><rect x="1241.9" y="269" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1244.86" y="279.5" ></text>
+</g>
+<g >
+<title>process_backlog (70 samples, 0.12%)</title><rect x="1523.8" y="381" width="1.9" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1526.82" y="391.5" ></text>
+</g>
+<g >
+<title>__local_bh_enable_ip (4 samples, 0.01%)</title><rect x="782.9" y="509" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="785.92" y="519.5" ></text>
+</g>
+<g >
+<title>netif_skb_features (6 samples, 0.01%)</title><rect x="1167.7" y="477" width="0.1" height="15.0" fill="rgb(244,144,0)" rx="2" ry="2" />
+<text  x="1170.66" y="487.5" ></text>
+</g>
+<g >
+<title>syscall_exit_to_user_mode (15 samples, 0.02%)</title><rect x="1552.3" y="813" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1555.29" y="823.5" ></text>
+</g>
+<g >
+<title>read_tsc (20 samples, 0.03%)</title><rect x="1171.6" y="637" width="0.5" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1174.56" y="647.5" ></text>
+</g>
+<g >
+<title>append&lt;tachyon::net::NewLimit&gt; (4 samples, 0.01%)</title><rect x="1566.3" y="813" width="0.1" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="1569.32" y="823.5" ></text>
+</g>
+<g >
+<title>__check_object_size (12 samples, 0.02%)</title><rect x="1205.9" y="733" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1208.92" y="743.5" ></text>
+</g>
+<g >
+<title>schedule (4 samples, 0.01%)</title><rect x="780.6" y="509" width="0.1" height="15.0" fill="rgb(236,136,0)" rx="2" ry="2" />
+<text  x="783.58" y="519.5" ></text>
+</g>
+<g >
+<title>mod_memcg_state (20 samples, 0.03%)</title><rect x="793.5" y="477" width="0.6" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="796.53" y="487.5" ></text>
+</g>
+<g >
+<title>tcp_data_ready (7 samples, 0.01%)</title><rect x="1241.6" y="269" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1244.60" y="279.5" ></text>
+</g>
+<g >
+<title>fput (8 samples, 0.01%)</title><rect x="798.0" y="605" width="0.2" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="800.97" y="615.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_established (4 samples, 0.01%)</title><rect x="1112.3" y="653" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1115.27" y="663.5" ></text>
+</g>
+<g >
+<title>_copy_to_iter (81 samples, 0.13%)</title><rect x="1517.7" y="637" width="2.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1520.69" y="647.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (42 samples, 0.07%)</title><rect x="1255.6" y="461" width="1.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1258.57" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (4 samples, 0.01%)</title><rect x="1187.0" y="829" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1189.97" y="839.5" ></text>
+</g>
+<g >
+<title>__GI___pthread_enable_asynccancel (10 samples, 0.02%)</title><rect x="1104.1" y="829" width="0.3" height="15.0" fill="rgb(228,91,91)" rx="2" ry="2" />
+<text  x="1107.12" y="839.5" ></text>
+</g>
+<g >
+<title>__send (3,103 samples, 5.17%)</title><rect x="1104.4" y="829" width="81.6" height="15.0" fill="rgb(231,95,95)" rx="2" ry="2" />
+<text  x="1107.38" y="839.5" >__send</text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (409 samples, 0.68%)</title><rect x="1488.4" y="669" width="10.7" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1491.38" y="679.5" ></text>
+</g>
+<g >
+<title>mod_timer (4 samples, 0.01%)</title><rect x="1236.6" y="237" width="0.1" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1239.57" y="247.5" ></text>
+</g>
+<g >
+<title>kfree_skbmem (11 samples, 0.02%)</title><rect x="1472.3" y="605" width="0.3" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1475.33" y="615.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (22 samples, 0.04%)</title><rect x="1186.1" y="829" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1189.08" y="839.5" ></text>
+</g>
+<g >
+<title>__ip_finish_output (99 samples, 0.16%)</title><rect x="1523.3" y="525" width="2.6" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1526.32" y="535.5" ></text>
+</g>
+<g >
+<title>__pv_queued_spin_lock_slowpath (65 samples, 0.11%)</title><rect x="1481.5" y="669" width="1.7" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1484.46" y="679.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (524 samples, 0.87%)</title><rect x="1485.9" y="685" width="13.8" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1488.93" y="695.5" ></text>
+</g>
+<g >
+<title>__wake_up (19 samples, 0.03%)</title><rect x="781.9" y="525" width="0.5" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="784.87" y="535.5" ></text>
+</g>
+<g >
+<title>preempt_count_sub (5 samples, 0.01%)</title><rect x="1254.6" y="525" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1257.57" y="535.5" ></text>
+</g>
+<g >
+<title>__check_object_size (64 samples, 0.11%)</title><rect x="790.0" y="477" width="1.7" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="793.03" y="487.5" ></text>
+</g>
+<g >
+<title>__fdget (17 samples, 0.03%)</title><rect x="1417.2" y="749" width="0.4" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1420.15" y="759.5" ></text>
+</g>
+<g >
+<title>all (60,048 samples, 100%)</title><rect x="10.0" y="957" width="1580.0" height="15.0" fill="rgb(255,130,130)" rx="2" ry="2" />
+<text  x="13.00" y="967.5" ></text>
+</g>
+<g >
+<title>tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::net::ReportPublisher, 512ul, 16384ul, true&gt;::start()::{lambda()#1}::operator()() const::{lambda()#1}::operator() (14,979 samples, 24.95%)</title><rect x="405.6" y="765" width="394.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="408.55" y="775.5" >tachyon::Pipeline&lt;tachyon::net::TcpGateway, tachyon::..</text>
+</g>
+<g >
+<title>sk_page_frag_refill (37 samples, 0.06%)</title><rect x="1118.1" y="685" width="1.0" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1121.12" y="695.5" ></text>
+</g>
+<g >
+<title>sock_def_readable (7 samples, 0.01%)</title><rect x="1241.6" y="253" width="0.2" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1244.60" y="263.5" ></text>
+</g>
+<g >
+<title>release_sock (66 samples, 0.11%)</title><rect x="1112.1" y="701" width="1.8" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1115.14" y="711.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (15 samples, 0.02%)</title><rect x="1513.9" y="669" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1516.93" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_ack (68 samples, 0.11%)</title><rect x="1471.5" y="637" width="1.8" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1474.46" y="647.5" ></text>
+</g>
+<g >
+<title>tachyon::net::TcpGateway::step (966 samples, 1.61%)</title><rect x="773.0" y="717" width="25.4" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="775.95" y="727.5" >t..</text>
+</g>
+<g >
+<title>tcp_filter (34 samples, 0.06%)</title><rect x="1231.8" y="317" width="0.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1234.76" y="327.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock (7 samples, 0.01%)</title><rect x="1251.5" y="461" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1254.52" y="471.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (4 samples, 0.01%)</title><rect x="1102.1" y="765" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1105.07" y="775.5" ></text>
+</g>
+<g >
+<title>__dev_queue_xmit (96 samples, 0.16%)</title><rect x="1523.4" y="493" width="2.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.40" y="503.5" ></text>
+</g>
+<g >
+<title>selinux_xfrm_sock_rcv_skb (10 samples, 0.02%)</title><rect x="1147.2" y="189" width="0.3" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1150.22" y="199.5" ></text>
+</g>
+<g >
+<title>in_lock_functions (38 samples, 0.06%)</title><rect x="1449.9" y="669" width="1.0" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1452.94" y="679.5" ></text>
+</g>
+<g >
+<title>tcp_v4_do_rcv (595 samples, 0.99%)</title><rect x="1232.8" y="317" width="15.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1235.78" y="327.5" ></text>
+</g>
+<g >
+<title>tcp_event_new_data_sent (54 samples, 0.09%)</title><rect x="1263.0" y="685" width="1.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1265.99" y="695.5" ></text>
+</g>
+<g >
+<title>end (28 samples, 0.05%)</title><rect x="1553.8" y="845" width="0.7" height="15.0" fill="rgb(104,215,215)" rx="2" ry="2" />
+<text  x="1556.77" y="855.5" ></text>
+</g>
+<g >
+<title>check_preemption_disabled (14 samples, 0.02%)</title><rect x="1486.8" y="637" width="0.3" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1489.75" y="647.5" ></text>
+</g>
+<g >
+<title>void tachyon::net::ReportPublisher::emit&lt;tachyon::net::Fill&gt; (4 samples, 0.01%)</title><rect x="1188.0" y="797" width="0.1" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="1190.97" y="807.5" ></text>
+</g>
+<g >
+<title>tachyon-book (15,033 samples, 25.03%)</title><rect x="10.0" y="941" width="395.6" height="15.0" fill="rgb(230,94,94)" rx="2" ry="2" />
+<text  x="13.00" y="951.5" >tachyon-book</text>
+</g>
+<g >
+<title>__fdget (20 samples, 0.03%)</title><rect x="1274.1" y="765" width="0.5" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1277.12" y="775.5" ></text>
+</g>
+<g >
+<title>ip_rcv (858 samples, 1.43%)</title><rect x="1137.5" y="349" width="22.6" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1140.51" y="359.5" >i..</text>
+</g>
+<g >
+<title>main (6 samples, 0.01%)</title><rect x="1553.5" y="829" width="0.1" height="15.0" fill="rgb(71,184,184)" rx="2" ry="2" />
+<text  x="1556.48" y="839.5" ></text>
+</g>
+<g >
+<title>ip_rcv (13 samples, 0.02%)</title><rect x="795.2" y="173" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.21" y="183.5" ></text>
+</g>
+<g >
+<title>__x64_sys_epoll_wait (18 samples, 0.03%)</title><rect x="642.1" y="653" width="0.5" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="645.13" y="663.5" ></text>
+</g>
+<g >
+<title>__x64_sys_recvfrom (5,741 samples, 9.56%)</title><rect x="1401.2" y="781" width="151.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1404.24" y="791.5" >__x64_sys_recvfrom</text>
+</g>
+<g >
+<title>ip_local_deliver (58 samples, 0.10%)</title><rect x="1523.9" y="317" width="1.5" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.88" y="327.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irq (83 samples, 0.14%)</title><rect x="1249.1" y="429" width="2.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1252.07" y="439.5" ></text>
+</g>
+<g >
+<title>tcp_check_space (66 samples, 0.11%)</title><rect x="1233.1" y="301" width="1.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1236.10" y="311.5" ></text>
+</g>
+<g >
+<title>nf_hook_slow (46 samples, 0.08%)</title><rect x="1168.2" y="557" width="1.2" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1171.16" y="567.5" ></text>
+</g>
+<g >
+<title>tcp_check_space (9 samples, 0.01%)</title><rect x="1262.7" y="685" width="0.3" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1265.73" y="695.5" ></text>
+</g>
+<g >
+<title>__tcp_send_ack.part.0 (128 samples, 0.21%)</title><rect x="1522.7" y="637" width="3.3" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1525.67" y="647.5" ></text>
+</g>
+<g >
+<title>cubictcp_cong_avoid (4 samples, 0.01%)</title><rect x="1240.6" y="269" width="0.1" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1243.63" y="279.5" ></text>
+</g>
+<g >
+<title>tcp_rcv_space_adjust (43 samples, 0.07%)</title><rect x="795.7" y="525" width="1.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="798.66" y="535.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (15 samples, 0.02%)</title><rect x="1201.3" y="717" width="0.4" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1204.34" y="727.5" ></text>
+</g>
+<g >
+<title>preempt_count_sub (25 samples, 0.04%)</title><rect x="1487.7" y="653" width="0.7" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1490.72" y="663.5" ></text>
+</g>
+<g >
+<title>read_tsc (18 samples, 0.03%)</title><rect x="1262.2" y="685" width="0.5" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1265.20" y="695.5" ></text>
+</g>
+<g >
+<title>read_tsc (18 samples, 0.03%)</title><rect x="1157.4" y="221" width="0.5" height="15.0" fill="rgb(242,142,0)" rx="2" ry="2" />
+<text  x="1160.40" y="231.5" ></text>
+</g>
+<g >
+<title>__check_object_size (63 samples, 0.10%)</title><rect x="1516.0" y="637" width="1.6" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1518.96" y="647.5" ></text>
+</g>
+<g >
+<title>__x64_sys_sendto (2,882 samples, 4.80%)</title><rect x="1199.0" y="813" width="75.8" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1201.97" y="823.5" >__x64_sy..</text>
+</g>
+<g >
+<title>__x64_sys_recvfrom (720 samples, 1.20%)</title><rect x="779.4" y="621" width="18.9" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="782.40" y="631.5" ></text>
+</g>
+<g >
+<title>preempt_count_sub (4 samples, 0.01%)</title><rect x="758.1" y="605" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="761.11" y="615.5" ></text>
+</g>
+<g >
+<title>rb_first (5 samples, 0.01%)</title><rect x="1237.4" y="285" width="0.1" height="15.0" fill="rgb(221,121,0)" rx="2" ry="2" />
+<text  x="1240.36" y="295.5" ></text>
+</g>
+<g >
+<title>sysvec_hyperv_stimer0 (4 samples, 0.01%)</title><rect x="1102.1" y="813" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1105.07" y="823.5" ></text>
+</g>
+<g >
+<title>__dev_queue_xmit (15 samples, 0.02%)</title><rect x="795.2" y="333" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.18" y="343.5" ></text>
+</g>
+<g >
+<title>__fget_light (1,024 samples, 1.71%)</title><rect x="721.9" y="589" width="26.9" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="724.91" y="599.5" >_..</text>
+</g>
+<g >
+<title>main (15 samples, 0.02%)</title><rect x="1556.2" y="813" width="0.4" height="15.0" fill="rgb(71,184,184)" rx="2" ry="2" />
+<text  x="1559.19" y="823.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::allocator&lt;unsigned long&gt; &gt;::size (4 samples, 0.01%)</title><rect x="1283.2" y="797" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1286.17" y="807.5" ></text>
+</g>
+<g >
+<title>__do_softirq (86 samples, 0.14%)</title><rect x="1523.5" y="445" width="2.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.54" y="455.5" ></text>
+</g>
+<g >
+<title>tcp_wfree (22 samples, 0.04%)</title><rect x="1256.8" y="509" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1259.83" y="519.5" ></text>
+</g>
+<g >
+<title>tachyon::net::ReportPublisher::rest (92 samples, 0.15%)</title><rect x="1188.1" y="861" width="2.4" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1191.11" y="871.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock (16 samples, 0.03%)</title><rect x="1162.1" y="413" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1165.06" y="423.5" ></text>
+</g>
+<g >
+<title>copyin (23 samples, 0.04%)</title><rect x="1206.3" y="717" width="0.6" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1209.34" y="727.5" ></text>
+</g>
+<g >
+<title>kfree_skbmem (8 samples, 0.01%)</title><rect x="1524.8" y="189" width="0.2" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1527.77" y="199.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (5 samples, 0.01%)</title><rect x="1111.9" y="685" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1114.93" y="695.5" ></text>
+</g>
+<g >
+<title>sk_reset_timer (5 samples, 0.01%)</title><rect x="1236.5" y="253" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1239.55" y="263.5" ></text>
+</g>
+<g >
+<title>__inet_lookup_established (69 samples, 0.11%)</title><rect x="1139.7" y="269" width="1.9" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1142.74" y="279.5" ></text>
+</g>
+<g >
+<title>check_preemption_disabled (8 samples, 0.01%)</title><rect x="1453.7" y="637" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1456.73" y="647.5" ></text>
+</g>
+<g >
+<title>tachyon_loadcli (15,046 samples, 25.06%)</title><rect x="1194.1" y="941" width="395.9" height="15.0" fill="rgb(230,94,94)" rx="2" ry="2" />
+<text  x="1197.11" y="951.5" >tachyon_loadcli</text>
+</g>
+<g >
+<title>__fget_light (29 samples, 0.05%)</title><rect x="1547.5" y="733" width="0.7" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1550.48" y="743.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (4,982 samples, 8.30%)</title><rect x="640.4" y="669" width="131.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="643.42" y="679.5" >do_syscall_64</text>
+</g>
+<g >
+<title>selinux_socket_sock_rcv_skb (24 samples, 0.04%)</title><rect x="1232.0" y="269" width="0.6" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1235.00" y="279.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (38 samples, 0.06%)</title><rect x="1110.9" y="685" width="1.0" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1113.93" y="695.5" ></text>
+</g>
+<g >
+<title>tcp_send_delayed_ack (8 samples, 0.01%)</title><rect x="1236.5" y="269" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1239.49" y="279.5" ></text>
+</g>
+<g >
+<title>sockfd_lookup_light (662 samples, 1.10%)</title><rect x="1530.8" y="749" width="17.4" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="1533.82" y="759.5" ></text>
+</g>
+<g >
+<title>tcp_cleanup_rbuf (173 samples, 0.29%)</title><rect x="1521.5" y="685" width="4.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1524.51" y="695.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (6 samples, 0.01%)</title><rect x="1175.8" y="573" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1178.84" y="583.5" ></text>
+</g>
+<g >
+<title>tcp_rearm_rto (14 samples, 0.02%)</title><rect x="1264.0" y="669" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1267.04" y="679.5" ></text>
+</g>
+<g >
+<title>enqueue_to_backlog (43 samples, 0.07%)</title><rect x="1165.4" y="429" width="1.2" height="15.0" fill="rgb(248,148,0)" rx="2" ry="2" />
+<text  x="1168.42" y="439.5" ></text>
+</g>
+<g >
+<title>security_sock_rcv_skb (25 samples, 0.04%)</title><rect x="1232.0" y="285" width="0.6" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1234.97" y="295.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irq (7 samples, 0.01%)</title><rect x="1525.5" y="365" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1528.48" y="375.5" ></text>
+</g>
+<g >
+<title>ip_send_check (18 samples, 0.03%)</title><rect x="1212.9" y="605" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1215.87" y="615.5" ></text>
+</g>
+<g >
+<title>tcp_schedule_loss_probe.part.0 (22 samples, 0.04%)</title><rect x="1264.6" y="685" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1267.62" y="695.5" ></text>
+</g>
+<g >
+<title>__tcp_cleanup_rbuf (25 samples, 0.04%)</title><rect x="1511.5" y="685" width="0.7" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1514.51" y="695.5" ></text>
+</g>
+<g >
+<title>selinux_sock_rcv_skb_compat (19 samples, 0.03%)</title><rect x="1232.1" y="253" width="0.5" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1235.13" y="263.5" ></text>
+</g>
+<g >
+<title>__fget_light (30 samples, 0.05%)</title><rect x="797.1" y="557" width="0.8" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="800.13" y="567.5" ></text>
+</g>
+<g >
+<title>tachyon::TscClock::now_ns (844 samples, 1.41%)</title><rect x="1567.8" y="813" width="22.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1570.77" y="823.5" >t..</text>
+</g>
+<g >
+<title>fput (447 samples, 0.74%)</title><rect x="758.2" y="621" width="11.8" height="15.0" fill="rgb(239,139,0)" rx="2" ry="2" />
+<text  x="761.24" y="631.5" ></text>
+</g>
+<g >
+<title>copyout (50 samples, 0.08%)</title><rect x="791.8" y="461" width="1.3" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="794.76" y="471.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (2,897 samples, 4.82%)</title><rect x="1198.6" y="829" width="76.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1201.58" y="839.5" >x64_sys_..</text>
+</g>
+<g >
+<title>ack (10 samples, 0.02%)</title><rect x="1283.2" y="813" width="0.2" height="15.0" fill="rgb(86,198,198)" rx="2" ry="2" />
+<text  x="1286.17" y="823.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (21 samples, 0.03%)</title><rect x="782.4" y="525" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="785.37" y="535.5" ></text>
+</g>
+<g >
+<title>simple_copy_to_iter (125 samples, 0.21%)</title><rect x="790.0" y="493" width="3.3" height="15.0" fill="rgb(234,134,0)" rx="2" ry="2" />
+<text  x="793.03" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::bench::LatencyHistogram::record (6 samples, 0.01%)</title><rect x="1283.3" y="797" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1286.28" y="807.5" ></text>
+</g>
+<g >
+<title>selinux_ip_postroute (42 samples, 0.07%)</title><rect x="1168.2" y="541" width="1.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1171.24" y="551.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_bh (8 samples, 0.01%)</title><rect x="1470.2" y="669" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1473.20" y="679.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_bh (17 samples, 0.03%)</title><rect x="1200.8" y="733" width="0.4" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1203.79" y="743.5" ></text>
+</g>
+<g >
+<title>sk_page_frag_refill (55 samples, 0.09%)</title><rect x="1207.2" y="733" width="1.4" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1210.16" y="743.5" ></text>
+</g>
+<g >
+<title>tcp_update_pacing_rate (25 samples, 0.04%)</title><rect x="1155.6" y="221" width="0.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1158.61" y="231.5" ></text>
+</g>
+<g >
+<title>__x64_sys_sendto (9 samples, 0.01%)</title><rect x="1107.4" y="781" width="0.3" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1110.43" y="791.5" ></text>
+</g>
+<g >
+<title>ip_rcv_finish_core.constprop.0 (12 samples, 0.02%)</title><rect x="1159.8" y="333" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1162.77" y="343.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::RingSink&lt;16384ul&gt; &gt;::cancel (50 samples, 0.08%)</title><rect x="399.0" y="845" width="1.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="401.97" y="855.5" ></text>
+</g>
+<g >
+<title>__do_softirq (14 samples, 0.02%)</title><rect x="795.2" y="285" width="0.4" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.18" y="295.5" ></text>
+</g>
+<g >
+<title>ktime_get (5 samples, 0.01%)</title><rect x="1262.1" y="685" width="0.1" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1265.07" y="695.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (24 samples, 0.04%)</title><rect x="1112.4" y="653" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1115.38" y="663.5" ></text>
+</g>
+<g >
+<title>irq_exit_rcu (4 samples, 0.01%)</title><rect x="1102.1" y="797" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1105.07" y="807.5" ></text>
+</g>
+<g >
+<title>validate_xmit_skb (10 samples, 0.02%)</title><rect x="1167.7" y="493" width="0.2" height="15.0" fill="rgb(224,124,0)" rx="2" ry="2" />
+<text  x="1170.66" y="503.5" ></text>
+</g>
+<g >
+<title>ip_local_out (106 samples, 0.18%)</title><rect x="1523.2" y="573" width="2.8" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1526.22" y="583.5" ></text>
+</g>
+<g >
+<title>dst_release (17 samples, 0.03%)</title><rect x="1149.9" y="237" width="0.4" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1152.87" y="247.5" ></text>
+</g>
+<g >
+<title>mod_memcg_state (32 samples, 0.05%)</title><rect x="1272.3" y="685" width="0.8" height="15.0" fill="rgb(229,129,0)" rx="2" ry="2" />
+<text  x="1275.31" y="695.5" ></text>
+</g>
+<g >
+<title>release_sock (25 samples, 0.04%)</title><rect x="1422.1" y="717" width="0.6" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1425.08" y="727.5" ></text>
+</g>
+<g >
+<title>preempt_count_sub (12 samples, 0.02%)</title><rect x="1499.4" y="669" width="0.3" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1502.41" y="679.5" ></text>
+</g>
+<g >
+<title>__build_skb_around (5 samples, 0.01%)</title><rect x="1270.5" y="701" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1273.49" y="711.5" ></text>
+</g>
+<g >
+<title>_mm_pause (61 samples, 0.10%)</title><rect x="403.9" y="845" width="1.7" height="15.0" fill="rgb(85,197,197)" rx="2" ry="2" />
+<text  x="406.95" y="855.5" ></text>
+</g>
+<g >
+<title>ktime_get (5 samples, 0.01%)</title><rect x="1526.2" y="653" width="0.2" height="15.0" fill="rgb(222,122,0)" rx="2" ry="2" />
+<text  x="1529.25" y="663.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (59 samples, 0.10%)</title><rect x="1143.6" y="253" width="1.6" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1146.61" y="263.5" ></text>
+</g>
+<g >
+<title>tcp_sendmsg_locked (2,685 samples, 4.47%)</title><rect x="1203.3" y="749" width="70.7" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1206.34" y="759.5" >tcp_sen..</text>
+</g>
+<g >
+<title>tcp_cleanup_rbuf (31 samples, 0.05%)</title><rect x="794.8" y="525" width="0.9" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="797.84" y="535.5" ></text>
+</g>
+<g >
+<title>avc_lookup (16 samples, 0.03%)</title><rect x="1168.8" y="461" width="0.5" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1171.85" y="471.5" ></text>
+</g>
+<g >
+<title>handle_frames (35 samples, 0.06%)</title><rect x="1282.9" y="829" width="0.9" height="15.0" fill="rgb(88,199,199)" rx="2" ry="2" />
+<text  x="1285.86" y="839.5" ></text>
+</g>
+<g >
+<title>std::__atomic_base&lt;unsigned long&gt;::load (668 samples, 1.11%)</title><rect x="1081.5" y="845" width="17.5" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1084.46" y="855.5" ></text>
+</g>
+<g >
+<title>ip_local_deliver_finish (11 samples, 0.02%)</title><rect x="795.2" y="141" width="0.3" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="798.21" y="151.5" ></text>
+</g>
+<g >
+<title>_raw_write_unlock_irq (20 samples, 0.03%)</title><rect x="752.7" y="589" width="0.6" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="755.74" y="599.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::RingSink&lt;16384ul&gt; &gt;::reduce (6 samples, 0.01%)</title><rect x="400.3" y="845" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="403.29" y="855.5" ></text>
+</g>
+<g >
+<title>_raw_spin_lock_irqsave (4 samples, 0.01%)</title><rect x="1255.5" y="461" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1258.47" y="471.5" ></text>
+</g>
+<g >
+<title>__raw_callee_save___pv_queued_spin_unlock (11 samples, 0.02%)</title><rect x="1202.5" y="717" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="1205.47" y="727.5" ></text>
+</g>
+<g >
+<title>std::__atomic_base&lt;bool&gt;::load (42 samples, 0.07%)</title><rect x="502.2" y="701" width="1.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="505.17" y="711.5" ></text>
+</g>
+</g>
+</svg>

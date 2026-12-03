@@ -1,0 +1,2371 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="1600" height="798" onload="init(evt)" viewBox="0 0 1600 798" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#search, #ignorecase { opacity:0.1; cursor:pointer; }
+	#search:hover, #search.show, #ignorecase:hover, #ignorecase.show { opacity:1; }
+	#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+	#title { text-anchor:middle; font-size:17px}
+	#unzoom { cursor:pointer; }
+	#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+	.hide { display:none; }
+	.parent { opacity:0.5; }
+</style>
+<script type="text/ecmascript">
+<![CDATA[
+	"use strict";
+	var details, searchbtn, unzoombtn, matchedtxt, svg, searching, currentSearchTerm, ignorecase, ignorecaseBtn;
+	function init(evt) {
+		details = document.getElementById("details").firstChild;
+		searchbtn = document.getElementById("search");
+		ignorecaseBtn = document.getElementById("ignorecase");
+		unzoombtn = document.getElementById("unzoom");
+		matchedtxt = document.getElementById("matched");
+		svg = document.getElementsByTagName("svg")[0];
+		searching = 0;
+		currentSearchTerm = null;
+
+		// use GET parameters to restore a flamegraphs state.
+		var params = get_params();
+		if (params.x && params.y)
+			zoom(find_group(document.querySelector('[x="' + params.x + '"][y="' + params.y + '"]')));
+                if (params.s) search(params.s);
+	}
+
+	// event listeners
+	window.addEventListener("click", function(e) {
+		var target = find_group(e.target);
+		if (target) {
+			if (target.nodeName == "a") {
+				if (e.ctrlKey === false) return;
+				e.preventDefault();
+			}
+			if (target.classList.contains("parent")) unzoom(true);
+			zoom(target);
+			if (!document.querySelector('.parent')) {
+				// we have basically done a clearzoom so clear the url
+				var params = get_params();
+				if (params.x) delete params.x;
+				if (params.y) delete params.y;
+				history.replaceState(null, null, parse_params(params));
+				unzoombtn.classList.add("hide");
+				return;
+			}
+
+			// set parameters for zoom state
+			var el = target.querySelector("rect");
+			if (el && el.attributes && el.attributes.y && el.attributes._orig_x) {
+				var params = get_params()
+				params.x = el.attributes._orig_x.value;
+				params.y = el.attributes.y.value;
+				history.replaceState(null, null, parse_params(params));
+			}
+		}
+		else if (e.target.id == "unzoom") clearzoom();
+		else if (e.target.id == "search") search_prompt();
+		else if (e.target.id == "ignorecase") toggle_ignorecase();
+	}, false)
+
+	// mouse-over for info
+	// show
+	window.addEventListener("mouseover", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = "Function: " + g_to_text(target);
+	}, false)
+
+	// clear
+	window.addEventListener("mouseout", function(e) {
+		var target = find_group(e.target);
+		if (target) details.nodeValue = ' ';
+	}, false)
+
+	// ctrl-F for search
+	// ctrl-I to toggle case-sensitive search
+	window.addEventListener("keydown",function (e) {
+		if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+			e.preventDefault();
+			search_prompt();
+		}
+		else if (e.ctrlKey && e.keyCode === 73) {
+			e.preventDefault();
+			toggle_ignorecase();
+		}
+	}, false)
+
+	// functions
+	function get_params() {
+		var params = {};
+		var paramsarr = window.location.search.substr(1).split('&');
+		for (var i = 0; i < paramsarr.length; ++i) {
+			var tmp = paramsarr[i].split("=");
+			if (!tmp[0] || !tmp[1]) continue;
+			params[tmp[0]]  = decodeURIComponent(tmp[1]);
+		}
+		return params;
+	}
+	function parse_params(params) {
+		var uri = "?";
+		for (var key in params) {
+			uri += key + '=' + encodeURIComponent(params[key]) + '&';
+		}
+		if (uri.slice(-1) == "&")
+			uri = uri.substring(0, uri.length - 1);
+		if (uri == '?')
+			uri = window.location.href.split('?')[0];
+		return uri;
+	}
+	function find_child(node, selector) {
+		var children = node.querySelectorAll(selector);
+		if (children.length) return children[0];
+	}
+	function find_group(node) {
+		var parent = node.parentElement;
+		if (!parent) return;
+		if (parent.id == "frames") return node;
+		return find_group(parent);
+	}
+	function orig_save(e, attr, val) {
+		if (e.attributes["_orig_" + attr] != undefined) return;
+		if (e.attributes[attr] == undefined) return;
+		if (val == undefined) val = e.attributes[attr].value;
+		e.setAttribute("_orig_" + attr, val);
+	}
+	function orig_load(e, attr) {
+		if (e.attributes["_orig_"+attr] == undefined) return;
+		e.attributes[attr].value = e.attributes["_orig_" + attr].value;
+		e.removeAttribute("_orig_"+attr);
+	}
+	function g_to_text(e) {
+		var text = find_child(e, "title").firstChild.nodeValue;
+		return (text)
+	}
+	function g_to_func(e) {
+		var func = g_to_text(e);
+		// if there's any manipulation we want to do to the function
+		// name before it's searched, do it here before returning.
+		return (func);
+	}
+	function update_text(e) {
+		var r = find_child(e, "rect");
+		var t = find_child(e, "text");
+		var w = parseFloat(r.attributes.width.value) -3;
+		var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+		t.attributes.x.value = parseFloat(r.attributes.x.value) + 3;
+
+		// Smaller than this size won't fit anything
+		if (w < 2 * 12 * 0.59) {
+			t.textContent = "";
+			return;
+		}
+
+		t.textContent = txt;
+		var sl = t.getSubStringLength(0, txt.length);
+		// check if only whitespace or if we can fit the entire string into width w
+		if (/^ *$/.test(txt) || sl < w)
+			return;
+
+		// this isn't perfect, but gives a good starting point
+		// and avoids calling getSubStringLength too often
+		var start = Math.floor((w/sl) * txt.length);
+		for (var x = start; x > 0; x = x-2) {
+			if (t.getSubStringLength(0, x + 2) <= w) {
+				t.textContent = txt.substring(0, x) + "..";
+				return;
+			}
+		}
+		t.textContent = "";
+	}
+
+	// zoom
+	function zoom_reset(e) {
+		if (e.attributes != undefined) {
+			orig_load(e, "x");
+			orig_load(e, "width");
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_reset(c[i]);
+		}
+	}
+	function zoom_child(e, x, ratio) {
+		if (e.attributes != undefined) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = (parseFloat(e.attributes.x.value) - x - 10) * ratio + 10;
+				if (e.tagName == "text")
+					e.attributes.x.value = find_child(e.parentNode, "rect[x]").attributes.x.value + 3;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseFloat(e.attributes.width.value) * ratio;
+			}
+		}
+
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_child(c[i], x - 10, ratio);
+		}
+	}
+	function zoom_parent(e) {
+		if (e.attributes) {
+			if (e.attributes.x != undefined) {
+				orig_save(e, "x");
+				e.attributes.x.value = 10;
+			}
+			if (e.attributes.width != undefined) {
+				orig_save(e, "width");
+				e.attributes.width.value = parseInt(svg.width.baseVal.value) - (10 * 2);
+			}
+		}
+		if (e.childNodes == undefined) return;
+		for (var i = 0, c = e.childNodes; i < c.length; i++) {
+			zoom_parent(c[i]);
+		}
+	}
+	function zoom(node) {
+		var attr = find_child(node, "rect").attributes;
+		var width = parseFloat(attr.width.value);
+		var xmin = parseFloat(attr.x.value);
+		var xmax = parseFloat(xmin + width);
+		var ymin = parseFloat(attr.y.value);
+		var ratio = (svg.width.baseVal.value - 2 * 10) / width;
+
+		// XXX: Workaround for JavaScript float issues (fix me)
+		var fudge = 0.0001;
+
+		unzoombtn.classList.remove("hide");
+
+		var el = document.getElementById("frames").children;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var a = find_child(e, "rect").attributes;
+			var ex = parseFloat(a.x.value);
+			var ew = parseFloat(a.width.value);
+			var upstack;
+			// Is it an ancestor
+			if (0 == 0) {
+				upstack = parseFloat(a.y.value) > ymin;
+			} else {
+				upstack = parseFloat(a.y.value) < ymin;
+			}
+			if (upstack) {
+				// Direct ancestor
+				if (ex <= xmin && (ex+ew+fudge) >= xmax) {
+					e.classList.add("parent");
+					zoom_parent(e);
+					update_text(e);
+				}
+				// not in current path
+				else
+					e.classList.add("hide");
+			}
+			// Children maybe
+			else {
+				// no common path
+				if (ex < xmin || ex + fudge >= xmax) {
+					e.classList.add("hide");
+				}
+				else {
+					zoom_child(e, xmin, ratio);
+					update_text(e);
+				}
+			}
+		}
+		search();
+	}
+	function unzoom(dont_update_text) {
+		unzoombtn.classList.add("hide");
+		var el = document.getElementById("frames").children;
+		for(var i = 0; i < el.length; i++) {
+			el[i].classList.remove("parent");
+			el[i].classList.remove("hide");
+			zoom_reset(el[i]);
+			if(!dont_update_text) update_text(el[i]);
+		}
+		search();
+	}
+	function clearzoom() {
+		unzoom();
+
+		// remove zoom state
+		var params = get_params();
+		if (params.x) delete params.x;
+		if (params.y) delete params.y;
+		history.replaceState(null, null, parse_params(params));
+	}
+
+	// search
+	function toggle_ignorecase() {
+		ignorecase = !ignorecase;
+		if (ignorecase) {
+			ignorecaseBtn.classList.add("show");
+		} else {
+			ignorecaseBtn.classList.remove("show");
+		}
+		reset_search();
+		search();
+	}
+	function reset_search() {
+		var el = document.querySelectorAll("#frames rect");
+		for (var i = 0; i < el.length; i++) {
+			orig_load(el[i], "fill")
+		}
+		var params = get_params();
+		delete params.s;
+		history.replaceState(null, null, parse_params(params));
+	}
+	function search_prompt() {
+		if (!searching) {
+			var term = prompt("Enter a search term (regexp " +
+			    "allowed, eg: ^ext4_)"
+			    + (ignorecase ? ", ignoring case" : "")
+			    + "\nPress Ctrl-i to toggle case sensitivity", "");
+			if (term != null) search(term);
+		} else {
+			reset_search();
+			searching = 0;
+			currentSearchTerm = null;
+			searchbtn.classList.remove("show");
+			searchbtn.firstChild.nodeValue = "Search"
+			matchedtxt.classList.add("hide");
+			matchedtxt.firstChild.nodeValue = ""
+		}
+	}
+	function search(term) {
+		if (term) currentSearchTerm = term;
+		if (currentSearchTerm === null) return;
+
+		var re = new RegExp(currentSearchTerm, ignorecase ? 'i' : '');
+		var el = document.getElementById("frames").children;
+		var matches = new Object();
+		var maxwidth = 0;
+		for (var i = 0; i < el.length; i++) {
+			var e = el[i];
+			var func = g_to_func(e);
+			var rect = find_child(e, "rect");
+			if (func == null || rect == null)
+				continue;
+
+			// Save max width. Only works as we have a root frame
+			var w = parseFloat(rect.attributes.width.value);
+			if (w > maxwidth)
+				maxwidth = w;
+
+			if (func.match(re)) {
+				// highlight
+				var x = parseFloat(rect.attributes.x.value);
+				orig_save(rect, "fill");
+				rect.attributes.fill.value = "rgb(230,0,230)";
+
+				// remember matches
+				if (matches[x] == undefined) {
+					matches[x] = w;
+				} else {
+					if (w > matches[x]) {
+						// overwrite with parent
+						matches[x] = w;
+					}
+				}
+				searching = 1;
+			}
+		}
+		if (!searching)
+			return;
+		var params = get_params();
+		params.s = currentSearchTerm;
+		history.replaceState(null, null, parse_params(params));
+
+		searchbtn.classList.add("show");
+		searchbtn.firstChild.nodeValue = "Reset Search";
+
+		// calculate percent matched, excluding vertical overlap
+		var count = 0;
+		var lastx = -1;
+		var lastw = 0;
+		var keys = Array();
+		for (k in matches) {
+			if (matches.hasOwnProperty(k))
+				keys.push(k);
+		}
+		// sort the matched frames by their x location
+		// ascending, then width descending
+		keys.sort(function(a, b){
+			return a - b;
+		});
+		// Step through frames saving only the biggest bottom-up frames
+		// thanks to the sort order. This relies on the tree property
+		// where children are always smaller than their parents.
+		var fudge = 0.0001;	// JavaScript floating point
+		for (var k in keys) {
+			var x = parseFloat(keys[k]);
+			var w = matches[keys[k]];
+			if (x >= lastx + lastw - fudge) {
+				count += w;
+				lastx = x;
+				lastw = w;
+			}
+		}
+		// display matched percent
+		matchedtxt.classList.remove("hide");
+		var pct = 100 * count / maxwidth;
+		if (pct != 100) pct = pct.toFixed(1)
+		matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+	}
+]]>
+</script>
+<rect x="0.0" y="0" width="1600.0" height="798.0" fill="url(#background)"  />
+<text id="title" x="800.00" y="24" >book_flowgen</text>
+<text id="subtitle" x="800.00" y="48" >cpu-clock, 4999 Hz, 6.6.87.2-microsoft-standard-WSL2</text>
+<text id="details" x="10.00" y="781" > </text>
+<text id="unzoom" x="10.00" y="24" class="hide">Reset Zoom</text>
+<text id="search" x="1490.00" y="24" >Search</text>
+<text id="ignorecase" x="1574.00" y="24" >ic</text>
+<text id="matched" x="1490.00" y="781" > </text>
+<g id="frames">
+<g >
+<title>tachyon::PriceLevel::empty (227 samples, 0.57%)</title><rect x="846.3" y="429" width="9.0" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="849.33" y="439.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_Vector_base (5 samples, 0.01%)</title><rect x="71.2" y="397" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="407.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::below (8 samples, 0.02%)</title><rect x="47.4" y="573" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.38" y="583.5" ></text>
+</g>
+<g >
+<title>release_pages (3 samples, 0.01%)</title><rect x="10.3" y="445" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="13.32" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderPool::acquire (8 samples, 0.02%)</title><rect x="40.9" y="541" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="43.92" y="551.5" ></text>
+</g>
+<g >
+<title>unmap_region.constprop.0 (44 samples, 0.11%)</title><rect x="1544.7" y="173" width="1.7" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1547.70" y="183.5" ></text>
+</g>
+<g >
+<title>__vdso_clock_gettime (3 samples, 0.01%)</title><rect x="1586.1" y="445" width="0.1" height="15.0" fill="rgb(229,92,92)" rx="2" ry="2" />
+<text  x="1589.08" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::remove (552 samples, 1.38%)</title><rect x="860.0" y="429" width="21.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="863.03" y="439.5" >t..</text>
+</g>
+<g >
+<title>do_vmi_munmap (13 samples, 0.03%)</title><rect x="10.3" y="541" width="0.5" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="13.32" y="551.5" ></text>
+</g>
+<g >
+<title>unmap_page_range (4 samples, 0.01%)</title><rect x="10.7" y="461" width="0.1" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="13.67" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (301 samples, 0.75%)</title><rect x="978.0" y="445" width="11.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="981.02" y="455.5" ></text>
+</g>
+<g >
+<title>level_at (481 samples, 1.21%)</title><rect x="542.1" y="429" width="19.0" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="545.08" y="439.5" ></text>
+</g>
+<g >
+<title>folio_batch_move_lru (5 samples, 0.01%)</title><rect x="13.4" y="461" width="0.2" height="15.0" fill="rgb(249,149,0)" rx="2" ry="2" />
+<text  x="16.37" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::erase (1,287 samples, 3.23%)</title><rect x="97.0" y="493" width="50.9" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="99.99" y="503.5" >tachy..</text>
+</g>
+<g >
+<title>do_user_addr_fault (596 samples, 1.49%)</title><rect x="11.5" y="557" width="23.6" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="14.54" y="567.5" >d..</text>
+</g>
+<g >
+<title>operator new (9 samples, 0.02%)</title><rect x="75.5" y="333" width="0.4" height="15.0" fill="rgb(246,118,118)" rx="2" ry="2" />
+<text  x="78.53" y="343.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::erase (7 samples, 0.02%)</title><rect x="38.4" y="541" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="41.43" y="551.5" ></text>
+</g>
+<g >
+<title>benchmark::internal::(anonymous namespace)::RunBenchmarks (38,832 samples, 97.31%)</title><rect x="48.2" y="621" width="1537.6" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="51.25" y="631.5" >benchmark::internal::(anonymous namespace)::RunBenchmarks</text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::match (13 samples, 0.03%)</title><rect x="39.9" y="557" width="0.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="42.93" y="567.5" ></text>
+</g>
+<g >
+<title>__run_exit_handlers (13 samples, 0.03%)</title><rect x="10.3" y="653" width="0.5" height="15.0" fill="rgb(232,97,97)" rx="2" ry="2" />
+<text  x="13.32" y="663.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (16 samples, 0.04%)</title><rect x="77.8" y="317" width="0.6" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="80.79" y="327.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::push_back (3 samples, 0.01%)</title><rect x="41.2" y="541" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="44.24" y="551.5" ></text>
+</g>
+<g >
+<title>systrim.constprop.0 (54 samples, 0.14%)</title><rect x="1544.3" y="317" width="2.1" height="15.0" fill="rgb(240,108,108)" rx="2" ry="2" />
+<text  x="1547.31" y="327.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (4 samples, 0.01%)</title><rect x="41.4" y="557" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="44.44" y="567.5" ></text>
+</g>
+<g >
+<title>rcu_core_si (6 samples, 0.02%)</title><rect x="997.7" y="397" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1000.70" y="407.5" ></text>
+</g>
+<g >
+<title>rcu_nocb_unlock_irqrestore.part.0 (4 samples, 0.01%)</title><rect x="1192.5" y="333" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1195.51" y="343.5" ></text>
+</g>
+<g >
+<title>(anonymous namespace)::BM_SingleThread (37,836 samples, 94.82%)</title><rect x="48.4" y="509" width="1498.1" height="15.0" fill="rgb(217,217,65)" rx="2" ry="2" />
+<text  x="51.37" y="519.5" >(anonymous namespace)::BM_SingleThread</text>
+</g>
+<g >
+<title>__vm_munmap (13 samples, 0.03%)</title><rect x="10.3" y="557" width="0.5" height="15.0" fill="rgb(224,124,0)" rx="2" ry="2" />
+<text  x="13.32" y="567.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::next (5 samples, 0.01%)</title><rect x="47.5" y="557" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.50" y="567.5" ></text>
+</g>
+<g >
+<title>tachyon::Order* std::__uninitialized_default_n&lt;tachyon::Order*, unsigned long&gt; (64 samples, 0.16%)</title><rect x="75.9" y="397" width="2.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="78.89" y="407.5" ></text>
+</g>
+<g >
+<title>best (17 samples, 0.04%)</title><rect x="339.9" y="445" width="0.7" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="342.91" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::next (3 samples, 0.01%)</title><rect x="42.5" y="557" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="45.47" y="567.5" ></text>
+</g>
+<g >
+<title>get_page_from_freelist (3 samples, 0.01%)</title><rect x="74.4" y="173" width="0.1" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="77.42" y="183.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (2,226 samples, 5.58%)</title><rect x="889.9" y="445" width="88.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="892.88" y="455.5" >tachyon::O..</text>
+</g>
+<g >
+<title>__irq_exit_rcu (7 samples, 0.02%)</title><rect x="997.7" y="429" width="0.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1000.66" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::reduce (16 samples, 0.04%)</title><rect x="1537.7" y="461" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1540.66" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (27 samples, 0.07%)</title><rect x="224.9" y="477" width="1.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="227.88" y="487.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (552 samples, 1.38%)</title><rect x="822.1" y="365" width="21.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="825.13" y="375.5" >t..</text>
+</g>
+<g >
+<title>benchmark::internal::BenchmarkInstance::Run (38,827 samples, 97.30%)</title><rect x="48.4" y="525" width="1537.3" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="51.37" y="535.5" >benchmark::internal::BenchmarkInstance::Run</text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::Order, std::allocator&lt;tachyon::Order&gt; &gt;::vector (73 samples, 0.18%)</title><rect x="75.5" y="445" width="2.9" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.53" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (1,137 samples, 2.85%)</title><rect x="1132.2" y="429" width="45.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1135.24" y="439.5" >tach..</text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (27 samples, 0.07%)</title><rect x="224.9" y="461" width="1.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="227.88" y="471.5" ></text>
+</g>
+<g >
+<title>sysvec_hyperv_stimer0 (7 samples, 0.02%)</title><rect x="997.7" y="461" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1000.66" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::FlowGenerator (10 samples, 0.03%)</title><rect x="35.4" y="621" width="0.4" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="38.38" y="631.5" ></text>
+</g>
+<g >
+<title>crosses (41 samples, 0.10%)</title><rect x="748.6" y="429" width="1.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="751.57" y="439.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (4 samples, 0.01%)</title><rect x="35.4" y="429" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="38.38" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::add_limit (48 samples, 0.12%)</title><rect x="39.7" y="573" width="1.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="42.70" y="583.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::reduce (119 samples, 0.30%)</title><rect x="855.3" y="429" width="4.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="858.31" y="439.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::vector (4 samples, 0.01%)</title><rect x="35.4" y="525" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.38" y="535.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderPool::release (8 samples, 0.02%)</title><rect x="356.9" y="429" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="359.93" y="439.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_page_state (3 samples, 0.01%)</title><rect x="1546.3" y="93" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1549.33" y="103.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;tachyon::Order, std::allocator&lt;tachyon::Order&gt; &gt;::_M_create_storage (9 samples, 0.02%)</title><rect x="75.5" y="413" width="0.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.53" y="423.5" ></text>
+</g>
+<g >
+<title>__brk (54 samples, 0.14%)</title><rect x="1544.3" y="285" width="2.1" height="15.0" fill="rgb(235,101,101)" rx="2" ry="2" />
+<text  x="1547.31" y="295.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (131 samples, 0.33%)</title><rect x="1438.1" y="413" width="5.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1441.07" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (20 samples, 0.05%)</title><rect x="996.9" y="461" width="0.8" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="999.87" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (1,137 samples, 2.85%)</title><rect x="1132.2" y="413" width="45.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1135.24" y="423.5" >tach..</text>
+</g>
+<g >
+<title>operator (100 samples, 0.25%)</title><rect x="1585.9" y="557" width="3.9" height="15.0" fill="rgb(101,211,211)" rx="2" ry="2" />
+<text  x="1588.88" y="567.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (37 samples, 0.09%)</title><rect x="76.0" y="365" width="1.5" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="79.04" y="375.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (49 samples, 0.12%)</title><rect x="1515.3" y="413" width="1.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1518.28" y="423.5" ></text>
+</g>
+<g >
+<title>void std::_Construct&lt;tachyon::PriceLevel, tachyon::PriceLevel const&amp;&gt; (8 samples, 0.02%)</title><rect x="74.8" y="317" width="0.3" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="77.78" y="327.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::operator[] (45 samples, 0.11%)</title><rect x="340.9" y="429" width="1.8" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="343.90" y="439.5" ></text>
+</g>
+<g >
+<title>__get_free_pages (4 samples, 0.01%)</title><rect x="1546.2" y="93" width="0.1" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1549.17" y="103.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (3 samples, 0.01%)</title><rect x="75.8" y="269" width="0.1" height="15.0" fill="rgb(235,135,0)" rx="2" ry="2" />
+<text  x="78.77" y="279.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (3 samples, 0.01%)</title><rect x="1092.9" y="365" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1095.88" y="375.5" ></text>
+</g>
+<g >
+<title>find_next_best (188 samples, 0.47%)</title><rect x="787.8" y="413" width="7.4" height="15.0" fill="rgb(96,207,207)" rx="2" ry="2" />
+<text  x="790.77" y="423.5" ></text>
+</g>
+<g >
+<title>level_at (92 samples, 0.23%)</title><rect x="1444.4" y="445" width="3.6" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="1447.37" y="455.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (37 samples, 0.09%)</title><rect x="76.0" y="349" width="1.5" height="15.0" fill="rgb(235,135,0)" rx="2" ry="2" />
+<text  x="79.04" y="359.5" ></text>
+</g>
+<g >
+<title>folio_add_new_anon_rmap (8 samples, 0.02%)</title><rect x="13.6" y="493" width="0.3" height="15.0" fill="rgb(249,149,0)" rx="2" ry="2" />
+<text  x="16.56" y="503.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (18 samples, 0.05%)</title><rect x="348.4" y="413" width="0.7" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="351.42" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::LatencyClock::init (100 samples, 0.25%)</title><rect x="1585.9" y="621" width="3.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1588.88" y="631.5" ></text>
+</g>
+<g >
+<title>add_limit (14,140 samples, 35.44%)</title><rect x="437.0" y="461" width="559.8" height="15.0" fill="rgb(90,202,202)" rx="2" ry="2" />
+<text  x="439.95" y="471.5" >add_limit</text>
+</g>
+<g >
+<title>tachyon::OrderPool::acquire (1,646 samples, 4.12%)</title><rect x="561.1" y="429" width="65.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="564.12" y="439.5" >tachyon..</text>
+</g>
+<g >
+<title>lock_vma_under_rcu (4 samples, 0.01%)</title><rect x="34.9" y="541" width="0.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="37.94" y="551.5" ></text>
+</g>
+<g >
+<title>unmap_single_vma (22 samples, 0.06%)</title><rect x="1545.6" y="141" width="0.8" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1548.57" y="151.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::allocator&lt;tachyon::Order&gt; &gt;::allocate (9 samples, 0.02%)</title><rect x="75.5" y="381" width="0.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.53" y="391.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;::match (4 samples, 0.01%)</title><rect x="748.4" y="413" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="751.41" y="423.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (16 samples, 0.04%)</title><rect x="77.8" y="349" width="0.6" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="80.79" y="359.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::next (309 samples, 0.77%)</title><rect x="35.8" y="621" width="12.2" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="38.78" y="631.5" ></text>
+</g>
+<g >
+<title>tlb_flush_mmu (4 samples, 0.01%)</title><rect x="10.7" y="445" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="13.67" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::random_side (5 samples, 0.01%)</title><rect x="47.7" y="605" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.69" y="615.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;::match (938 samples, 2.35%)</title><rect x="332.7" y="461" width="37.2" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="335.74" y="471.5" >tac..</text>
+</g>
+<g >
+<title>do_user_addr_fault (4 samples, 0.01%)</title><rect x="71.3" y="189" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="74.25" y="199.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::allocator&lt;tachyon::PriceLevel&gt; &gt;::allocate (5 samples, 0.01%)</title><rect x="71.2" y="349" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="359.5" ></text>
+</g>
+<g >
+<title>cancel (10,634 samples, 26.65%)</title><rect x="997.9" y="477" width="421.1" height="15.0" fill="rgb(77,190,190)" rx="2" ry="2" />
+<text  x="1000.94" y="487.5" >cancel</text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::find (83 samples, 0.21%)</title><rect x="43.4" y="589" width="3.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="46.38" y="599.5" ></text>
+</g>
+<g >
+<title>_int_malloc (9 samples, 0.02%)</title><rect x="75.5" y="301" width="0.4" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="78.53" y="311.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::operator[] (394 samples, 0.99%)</title><rect x="542.1" y="413" width="15.6" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="545.08" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::remove (188 samples, 0.47%)</title><rect x="359.7" y="445" width="7.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="362.70" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::rest (23 samples, 0.06%)</title><rect x="40.4" y="557" width="1.0" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="43.45" y="567.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (74 samples, 0.19%)</title><rect x="354.0" y="397" width="2.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="357.00" y="407.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (6 samples, 0.02%)</title><rect x="1544.8" y="109" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1547.78" y="119.5" ></text>
+</g>
+<g >
+<title>release (312 samples, 0.78%)</title><rect x="344.9" y="445" width="12.3" height="15.0" fill="rgb(99,209,209)" rx="2" ry="2" />
+<text  x="347.89" y="455.5" ></text>
+</g>
+<g >
+<title>free_pcppages_bulk (3 samples, 0.01%)</title><rect x="10.7" y="349" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="13.71" y="359.5" ></text>
+</g>
+<g >
+<title>__do_sys_brk (4 samples, 0.01%)</title><rect x="75.6" y="189" width="0.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="78.57" y="199.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (492 samples, 1.23%)</title><rect x="128.5" y="445" width="19.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="131.47" y="455.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (79 samples, 0.20%)</title><rect x="71.6" y="301" width="3.2" height="15.0" fill="rgb(235,135,0)" rx="2" ry="2" />
+<text  x="74.65" y="311.5" ></text>
+</g>
+<g >
+<title>tachyon::Order* std::__uninitialized_default_n_a&lt;tachyon::Order*, unsigned long, tachyon::Order&gt; (3 samples, 0.01%)</title><rect x="35.7" y="525" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.66" y="535.5" ></text>
+</g>
+<g >
+<title>std::array&lt;std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;, 2ul&gt;::~array (54 samples, 0.14%)</title><rect x="1544.3" y="445" width="2.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1547.31" y="455.5" ></text>
+</g>
+<g >
+<title>rest (4,787 samples, 12.00%)</title><rect x="484.9" y="445" width="189.6" height="15.0" fill="rgb(93,204,204)" rx="2" ry="2" />
+<text  x="487.94" y="455.5" >rest</text>
+</g>
+<g >
+<title>level_at (1,026 samples, 2.57%)</title><rect x="1192.7" y="445" width="40.6" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="1195.66" y="455.5" >lev..</text>
+</g>
+<g >
+<title>__irq_exit_rcu (4 samples, 0.01%)</title><rect x="626.1" y="365" width="0.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="629.14" y="375.5" ></text>
+</g>
+<g >
+<title>std::__detail::_MakeUniq&lt;tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt; &gt;::__single_object std::make_unique&lt;tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;, tachyon::BookConfig, tachyon::flowgen::FlowGenerator::NullSink&amp;&gt; (10 samples, 0.03%)</title><rect x="35.4" y="605" width="0.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.38" y="615.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;unsigned long, std::allocator&lt;unsigned long&gt; &gt;::pop_back (9 samples, 0.02%)</title><rect x="43.0" y="589" width="0.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="46.02" y="599.5" ></text>
+</g>
+<g >
+<title>clock_gettime@@GLIBC_2.17 (92 samples, 0.23%)</title><rect x="1586.2" y="445" width="3.6" height="15.0" fill="rgb(224,85,85)" rx="2" ry="2" />
+<text  x="1589.20" y="455.5" ></text>
+</g>
+<g >
+<title>__x64_sys_brk (54 samples, 0.14%)</title><rect x="1544.3" y="221" width="2.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1547.31" y="231.5" ></text>
+</g>
+<g >
+<title>tachyon::Order* std::__uninitialized_default_n&lt;tachyon::Order*, unsigned long&gt; (3 samples, 0.01%)</title><rect x="35.7" y="509" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.66" y="519.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::remove_resting (40 samples, 0.10%)</title><rect x="38.1" y="573" width="1.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="41.07" y="583.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (187 samples, 0.47%)</title><rect x="369.9" y="461" width="7.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="372.88" y="471.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (4 samples, 0.01%)</title><rect x="78.2" y="221" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="81.18" y="231.5" ></text>
+</g>
+<g >
+<title>apply&lt;(anonymous namespace)::CountingSink&gt; (15,668 samples, 39.26%)</title><rect x="377.3" y="477" width="620.4" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="380.28" y="487.5" >apply&lt;(anonymous namespace)::CountingSink&gt;</text>
+</g>
+<g >
+<title>to_price (41 samples, 0.10%)</title><rect x="672.9" y="429" width="1.6" height="15.0" fill="rgb(86,198,198)" rx="2" ry="2" />
+<text  x="675.86" y="439.5" ></text>
+</g>
+<g >
+<title>__vdso_clock_gettime (92 samples, 0.23%)</title><rect x="1586.2" y="429" width="3.6" height="15.0" fill="rgb(229,92,92)" rx="2" ry="2" />
+<text  x="1589.20" y="439.5" ></text>
+</g>
+<g >
+<title>std::allocator_traits&lt;std::allocator&lt;tachyon::PriceLevel&gt; &gt;::deallocate (54 samples, 0.14%)</title><rect x="1544.3" y="381" width="2.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1547.31" y="391.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_page_state (6 samples, 0.02%)</title><rect x="13.6" y="477" width="0.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="16.60" y="487.5" ></text>
+</g>
+<g >
+<title>__do_sys_brk (54 samples, 0.14%)</title><rect x="1544.3" y="205" width="2.1" height="15.0" fill="rgb(230,130,0)" rx="2" ry="2" />
+<text  x="1547.31" y="215.5" ></text>
+</g>
+<g >
+<title>crosses (8 samples, 0.02%)</title><rect x="340.6" y="445" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="343.58" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::drift (11 samples, 0.03%)</title><rect x="41.6" y="605" width="0.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="44.60" y="615.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (3 samples, 0.01%)</title><rect x="1546.3" y="77" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1549.33" y="87.5" ></text>
+</g>
+<g >
+<title>charge_memcg (9 samples, 0.02%)</title><rect x="12.7" y="477" width="0.3" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="15.69" y="487.5" ></text>
+</g>
+<g >
+<title>rcu_nocb_unlock_irqrestore.part.0 (4 samples, 0.01%)</title><rect x="997.8" y="365" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1000.78" y="375.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (54 samples, 0.14%)</title><rect x="1544.3" y="253" width="2.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1547.31" y="263.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::insert (1,970 samples, 4.94%)</title><rect x="147.9" y="493" width="78.1" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="150.95" y="503.5" >tachyon::..</text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (118 samples, 0.30%)</title><rect x="817.5" y="381" width="4.6" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="820.46" y="391.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;tachyon::Order, std::allocator&lt;tachyon::Order&gt; &gt;::_M_allocate (9 samples, 0.02%)</title><rect x="75.5" y="397" width="0.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.53" y="407.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::empty (8 samples, 0.02%)</title><rect x="358.0" y="445" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="360.96" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::empty (3 samples, 0.01%)</title><rect x="39.2" y="557" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="42.22" y="567.5" ></text>
+</g>
+<g >
+<title>std::__new_allocator&lt;tachyon::Order&gt;::allocate (9 samples, 0.02%)</title><rect x="75.5" y="349" width="0.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.53" y="359.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (13 samples, 0.03%)</title><rect x="10.3" y="621" width="0.5" height="15.0" fill="rgb(245,145,0)" rx="2" ry="2" />
+<text  x="13.32" y="631.5" ></text>
+</g>
+<g >
+<title>benchmark::internal::(anonymous namespace)::RunInThread (38,829 samples, 97.31%)</title><rect x="48.3" y="541" width="1537.5" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="51.33" y="551.5" >benchmark::internal::(anonymous namespace)::RunInThread</text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (4,529 samples, 11.35%)</title><rect x="997.9" y="445" width="179.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1000.94" y="455.5" >tachyon::OrderIdMap&lt;tac..</text>
+</g>
+<g >
+<title>do_anonymous_page (6 samples, 0.02%)</title><rect x="78.1" y="269" width="0.2" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="81.10" y="279.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (79 samples, 0.20%)</title><rect x="71.6" y="317" width="3.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="74.65" y="327.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel* std::__do_uninit_fill_n&lt;tachyon::PriceLevel*, unsigned long, tachyon::PriceLevel&gt; (93 samples, 0.23%)</title><rect x="71.4" y="333" width="3.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="74.41" y="343.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (13 samples, 0.03%)</title><rect x="10.3" y="605" width="0.5" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="13.32" y="615.5" ></text>
+</g>
+<g >
+<title>rcu_core (6 samples, 0.02%)</title><rect x="997.7" y="381" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1000.70" y="391.5" ></text>
+</g>
+<g >
+<title>clock_gettime@@GLIBC_2.17 (4 samples, 0.01%)</title><rect x="71.1" y="493" width="0.1" height="15.0" fill="rgb(224,85,85)" rx="2" ry="2" />
+<text  x="74.06" y="503.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_deallocate (54 samples, 0.14%)</title><rect x="1544.3" y="397" width="2.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1547.31" y="407.5" ></text>
+</g>
+<g >
+<title>benchmark::RunSpecifiedBenchmarks (38,834 samples, 97.32%)</title><rect x="48.2" y="637" width="1537.6" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="51.21" y="647.5" >benchmark::RunSpecifiedBenchmarks</text>
+</g>
+<g >
+<title>asm_exc_page_fault (4 samples, 0.01%)</title><rect x="71.3" y="221" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="74.25" y="231.5" ></text>
+</g>
+<g >
+<title>try_charge_memcg (10 samples, 0.03%)</title><rect x="73.6" y="189" width="0.4" height="15.0" fill="rgb(234,134,0)" rx="2" ry="2" />
+<text  x="76.59" y="199.5" ></text>
+</g>
+<g >
+<title>__x64_sys_munmap (13 samples, 0.03%)</title><rect x="10.3" y="573" width="0.5" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="13.32" y="583.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::level_at (3 samples, 0.01%)</title><rect x="40.7" y="541" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="43.69" y="551.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (15 samples, 0.04%)</title><rect x="376.7" y="429" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="379.69" y="439.5" ></text>
+</g>
+<g >
+<title>__folio_alloc (4 samples, 0.01%)</title><rect x="35.4" y="317" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="38.38" y="327.5" ></text>
+</g>
+<g >
+<title>free_pages_and_swap_cache (4 samples, 0.01%)</title><rect x="10.7" y="413" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="13.67" y="423.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (79 samples, 0.20%)</title><rect x="71.6" y="285" width="3.2" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="74.65" y="295.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::to_index (12 samples, 0.03%)</title><rect x="38.7" y="557" width="0.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="41.75" y="567.5" ></text>
+</g>
+<g >
+<title>_compound_head (12 samples, 0.03%)</title><rect x="1545.6" y="125" width="0.4" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1548.57" y="135.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::erase (1,690 samples, 4.24%)</title><rect x="1450.3" y="429" width="66.9" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1453.31" y="439.5" >tachyon..</text>
+</g>
+<g >
+<title>unsigned int const&amp; std::min&lt;unsigned int&gt; (69 samples, 0.17%)</title><rect x="367.1" y="445" width="2.8" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="370.15" y="455.5" ></text>
+</g>
+<g >
+<title>release_pages (4 samples, 0.01%)</title><rect x="10.7" y="397" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="13.67" y="407.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (460 samples, 1.15%)</title><rect x="206.7" y="477" width="18.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="209.67" y="487.5" ></text>
+</g>
+<g >
+<title>try_charge_memcg (3 samples, 0.01%)</title><rect x="76.9" y="237" width="0.1" height="15.0" fill="rgb(234,134,0)" rx="2" ry="2" />
+<text  x="79.92" y="247.5" ></text>
+</g>
+<g >
+<title>dl_main (6 samples, 0.02%)</title><rect x="10.0" y="669" width="0.3" height="15.0" fill="rgb(235,101,101)" rx="2" ry="2" />
+<text  x="13.04" y="679.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_fill_initialize (93 samples, 0.23%)</title><rect x="71.4" y="397" width="3.7" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.41" y="407.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_fill_assign (98 samples, 0.25%)</title><rect x="71.2" y="445" width="3.9" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="455.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::Order, std::allocator&lt;tachyon::Order&gt; &gt;::_M_default_initialize (64 samples, 0.16%)</title><rect x="75.9" y="429" width="2.5" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.89" y="439.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (159 samples, 0.40%)</title><rect x="1431.8" y="429" width="6.3" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1434.78" y="439.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (5 samples, 0.01%)</title><rect x="77.2" y="237" width="0.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="80.23" y="247.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (218 samples, 0.55%)</title><rect x="1528.5" y="445" width="8.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1531.51" y="455.5" ></text>
+</g>
+<g >
+<title>best (4 samples, 0.01%)</title><rect x="748.4" y="429" width="0.2" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="751.41" y="439.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (4 samples, 0.01%)</title><rect x="71.3" y="205" width="0.1" height="15.0" fill="rgb(235,135,0)" rx="2" ry="2" />
+<text  x="74.25" y="215.5" ></text>
+</g>
+<g >
+<title>__folio_alloc (4 samples, 0.01%)</title><rect x="78.2" y="237" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="81.18" y="247.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (6 samples, 0.02%)</title><rect x="77.2" y="269" width="0.2" height="15.0" fill="rgb(221,121,0)" rx="2" ry="2" />
+<text  x="80.19" y="279.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot* std::__uninitialized_default_n_1&lt;false&gt;::__uninit_default_n&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot*, unsigned long&gt; (3 samples, 0.01%)</title><rect x="35.5" y="493" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.54" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::empty (47 samples, 0.12%)</title><rect x="793.3" y="397" width="1.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="796.35" y="407.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;::match (466 samples, 1.17%)</title><rect x="78.5" y="493" width="18.5" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="81.54" y="503.5" ></text>
+</g>
+<g >
+<title>irq_exit_rcu (4 samples, 0.01%)</title><rect x="626.1" y="381" width="0.2" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="629.14" y="391.5" ></text>
+</g>
+<g >
+<title>tachyon_pipelin (39,904 samples, 100.00%)</title><rect x="10.0" y="733" width="1580.0" height="15.0" fill="rgb(230,94,94)" rx="2" ry="2" />
+<text  x="13.00" y="743.5" >tachyon_pipelin</text>
+</g>
+<g >
+<title>std::chrono::_V2::steady_clock::now (97 samples, 0.24%)</title><rect x="1586.0" y="461" width="3.8" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="1589.00" y="471.5" ></text>
+</g>
+<g >
+<title>__folio_alloc (523 samples, 1.31%)</title><rect x="14.1" y="477" width="20.7" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="17.08" y="487.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (13 samples, 0.03%)</title><rect x="10.3" y="589" width="0.5" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="13.32" y="599.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;tachyon::Order, std::allocator&lt;tachyon::Order&gt; &gt;::_Vector_base (9 samples, 0.02%)</title><rect x="75.5" y="429" width="0.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.53" y="439.5" ></text>
+</g>
+<g >
+<title>__posix_memalign (5 samples, 0.01%)</title><rect x="71.2" y="285" width="0.2" height="15.0" fill="rgb(233,99,99)" rx="2" ry="2" />
+<text  x="74.21" y="295.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (991 samples, 2.48%)</title><rect x="1546.5" y="509" width="39.2" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1549.49" y="519.5" >tac..</text>
+</g>
+<g >
+<title>handle_mm_fault (8 samples, 0.02%)</title><rect x="78.1" y="301" width="0.3" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="81.10" y="311.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (4 samples, 0.01%)</title><rect x="71.3" y="173" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="74.25" y="183.5" ></text>
+</g>
+<g >
+<title>std::once_flag::_Prepare_execution::_Prepare_execution&lt;std::call_once&lt;tachyon::LatencyClock::init()::{lambda()#1}&gt;(std::once_flag&amp;, tachyon::LatencyClock::init()::{lambda()#1}&amp;&amp;)::{lambda()#1}&gt;(tachyon::LatencyClock::init()::{lambda()#1}&amp;)::{lambda()#1}::_FUN (100 samples, 0.25%)</title><rect x="1585.9" y="509" width="3.9" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1588.88" y="519.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_fill_assign (4 samples, 0.01%)</title><rect x="35.4" y="541" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.38" y="551.5" ></text>
+</g>
+<g >
+<title>all (39,904 samples, 100%)</title><rect x="10.0" y="749" width="1580.0" height="15.0" fill="rgb(255,130,130)" rx="2" ry="2" />
+<text  x="13.00" y="759.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_fill_assign (98 samples, 0.25%)</title><rect x="71.2" y="429" width="3.9" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::random_qty (8 samples, 0.02%)</title><rect x="47.4" y="605" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.38" y="615.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (4 samples, 0.01%)</title><rect x="1192.5" y="381" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1195.51" y="391.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (74 samples, 0.19%)</title><rect x="354.0" y="381" width="2.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="357.00" y="391.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot* std::__uninitialized_default_n_a&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot*, unsigned long, tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; (3 samples, 0.01%)</title><rect x="35.5" y="525" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.54" y="535.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (33,296 samples, 83.44%)</title><rect x="226.0" y="493" width="1318.3" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="228.95" y="503.5" >tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt;</text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (218 samples, 0.55%)</title><rect x="533.4" y="413" width="8.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="536.45" y="423.5" ></text>
+</g>
+<g >
+<title>__default_morecore@GLIBC_2.2.5 (54 samples, 0.14%)</title><rect x="1544.3" y="301" width="2.1" height="15.0" fill="rgb(233,99,99)" rx="2" ry="2" />
+<text  x="1547.31" y="311.5" ></text>
+</g>
+<g >
+<title>level_at (928 samples, 2.33%)</title><rect x="750.2" y="429" width="36.7" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="753.19" y="439.5" >lev..</text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (492 samples, 1.23%)</title><rect x="128.5" y="461" width="19.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="131.47" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::cancel (51 samples, 0.13%)</title><rect x="37.6" y="589" width="2.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="40.64" y="599.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (3 samples, 0.01%)</title><rect x="37.3" y="589" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="40.28" y="599.5" ></text>
+</g>
+<g >
+<title>__mem_cgroup_charge (14 samples, 0.04%)</title><rect x="76.6" y="269" width="0.5" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="79.56" y="279.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::Order, std::allocator&lt;tachyon::Order&gt; &gt;::vector (3 samples, 0.01%)</title><rect x="35.7" y="557" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.66" y="567.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::pick_live (4 samples, 0.01%)</title><rect x="48.0" y="621" width="0.2" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="51.01" y="631.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderPool::OrderPool (3 samples, 0.01%)</title><rect x="35.7" y="573" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.66" y="583.5" ></text>
+</g>
+<g >
+<title>std::allocator&lt;tachyon::Order&gt;::allocate (9 samples, 0.02%)</title><rect x="75.5" y="365" width="0.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.53" y="375.5" ></text>
+</g>
+<g >
+<title>RunThreads (38,829 samples, 97.31%)</title><rect x="48.3" y="573" width="1537.5" height="15.0" fill="rgb(94,206,206)" rx="2" ry="2" />
+<text  x="51.33" y="583.5" >RunThreads</text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (625 samples, 1.57%)</title><rect x="953.3" y="429" width="24.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="956.27" y="439.5" >t..</text>
+</g>
+<g >
+<title>release (1,256 samples, 3.15%)</title><rect x="795.4" y="429" width="49.8" height="15.0" fill="rgb(99,209,209)" rx="2" ry="2" />
+<text  x="798.45" y="439.5" >release</text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::pick_intent (14 samples, 0.04%)</title><rect x="42.0" y="605" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="45.03" y="615.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (9 samples, 0.02%)</title><rect x="74.2" y="221" width="0.4" height="15.0" fill="rgb(221,121,0)" rx="2" ry="2" />
+<text  x="77.22" y="231.5" ></text>
+</g>
+<g >
+<title>sysvec_hyperv_stimer0 (4 samples, 0.01%)</title><rect x="1192.5" y="429" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1195.51" y="439.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (5 samples, 0.01%)</title><rect x="34.5" y="413" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="37.55" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel* std::uninitialized_fill_n&lt;tachyon::PriceLevel*, unsigned long, tachyon::PriceLevel&gt; (93 samples, 0.23%)</title><rect x="71.4" y="365" width="3.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="74.41" y="375.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (4 samples, 0.01%)</title><rect x="35.4" y="349" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="38.38" y="359.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_hyperv_stimer0 (4 samples, 0.01%)</title><rect x="1092.9" y="429" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1095.88" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::below (3 samples, 0.01%)</title><rect x="47.9" y="589" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.89" y="599.5" ></text>
+</g>
+<g >
+<title>to_index (13 samples, 0.03%)</title><rect x="1537.1" y="445" width="0.6" height="15.0" fill="rgb(86,198,198)" rx="2" ry="2" />
+<text  x="1540.14" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::remove (8 samples, 0.02%)</title><rect x="39.3" y="557" width="0.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="42.34" y="567.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::operator[] (3 samples, 0.01%)</title><rect x="40.7" y="525" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="43.69" y="535.5" ></text>
+</g>
+<g >
+<title>remove_resting (5,938 samples, 14.88%)</title><rect x="1177.3" y="461" width="235.1" height="15.0" fill="rgb(98,209,209)" rx="2" ry="2" />
+<text  x="1180.26" y="471.5" >remove_resting</text>
+</g>
+<g >
+<title>tachyon::OrderPool::OrderPool (77 samples, 0.19%)</title><rect x="75.4" y="461" width="3.0" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="78.37" y="471.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (990 samples, 2.48%)</title><rect x="1093.0" y="429" width="39.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1096.04" y="439.5" >std..</text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (552 samples, 1.38%)</title><rect x="822.1" y="381" width="21.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="825.13" y="391.5" >t..</text>
+</g>
+<g >
+<title>__irq_exit_rcu (4 samples, 0.01%)</title><rect x="1192.5" y="397" width="0.2" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1195.51" y="407.5" ></text>
+</g>
+<g >
+<title>_int_malloc (5 samples, 0.01%)</title><rect x="71.2" y="237" width="0.2" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="74.21" y="247.5" ></text>
+</g>
+<g >
+<title>tachyon::Command&amp; std::vector&lt;tachyon::Command, std::allocator&lt;tachyon::Command&gt; &gt;::emplace_back&lt;tachyon::Command&gt; (618 samples, 1.55%)</title><rect x="10.9" y="605" width="24.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="13.91" y="615.5" >t..</text>
+</g>
+<g >
+<title>level_emptied (215 samples, 0.54%)</title><rect x="786.9" y="429" width="8.5" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="789.93" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::pick_live (121 samples, 0.30%)</title><rect x="42.6" y="605" width="4.8" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="45.59" y="615.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (49 samples, 0.12%)</title><rect x="1515.3" y="397" width="1.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1518.28" y="407.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderPool::release (272 samples, 0.68%)</title><rect x="1517.2" y="429" width="10.8" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1520.22" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (625 samples, 1.57%)</title><rect x="953.3" y="413" width="24.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="956.27" y="423.5" >t..</text>
+</g>
+<g >
+<title>_dl_start (7 samples, 0.02%)</title><rect x="10.0" y="701" width="0.3" height="15.0" fill="rgb(244,114,114)" rx="2" ry="2" />
+<text  x="13.04" y="711.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;::match (18 samples, 0.05%)</title><rect x="357.2" y="445" width="0.8" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="360.25" y="455.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_fill_initialize (4 samples, 0.01%)</title><rect x="35.4" y="509" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.38" y="519.5" ></text>
+</g>
+<g >
+<title>lock_vma_under_rcu (3 samples, 0.01%)</title><rect x="74.6" y="269" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="77.62" y="279.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_hyperv_stimer0 (4 samples, 0.01%)</title><rect x="1192.5" y="445" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1195.51" y="455.5" ></text>
+</g>
+<g >
+<title>[libc.so.6] (13 samples, 0.03%)</title><rect x="10.3" y="669" width="0.5" height="15.0" fill="rgb(235,101,101)" rx="2" ry="2" />
+<text  x="13.32" y="679.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::below (18 samples, 0.05%)</title><rect x="46.7" y="589" width="0.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="49.66" y="599.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (337 samples, 0.84%)</title><rect x="1501.9" y="413" width="13.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1504.94" y="423.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_allocate (5 samples, 0.01%)</title><rect x="71.2" y="365" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="375.5" ></text>
+</g>
+<g >
+<title>benchmark::internal::BenchmarkRunner::DoOneRepetition (38,829 samples, 97.31%)</title><rect x="48.3" y="605" width="1537.5" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="51.33" y="615.5" >benchmark::internal::BenchmarkRunner::DoOneRepetition</text>
+</g>
+<g >
+<title>__list_del_entry_valid_or_report (3 samples, 0.01%)</title><rect x="34.4" y="413" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="37.43" y="423.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::operator[] (92 samples, 0.23%)</title><rect x="1444.4" y="429" width="3.6" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1447.37" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::slot_index (906 samples, 2.27%)</title><rect x="808.1" y="397" width="35.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="811.12" y="407.5" >tac..</text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (5 samples, 0.01%)</title><rect x="13.4" y="445" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="16.37" y="455.5" ></text>
+</g>
+<g >
+<title>std::__new_allocator&lt;tachyon::PriceLevel&gt;::allocate (5 samples, 0.01%)</title><rect x="71.2" y="317" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="327.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (93 samples, 0.23%)</title><rect x="1540.6" y="477" width="3.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1543.62" y="487.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::FlowGenerator::pick_live (5 samples, 0.01%)</title><rect x="47.2" y="557" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.18" y="567.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (568 samples, 1.42%)</title><rect x="12.5" y="541" width="22.4" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="15.45" y="551.5" >h..</text>
+</g>
+<g >
+<title>folio_add_lru (6 samples, 0.02%)</title><rect x="13.3" y="477" width="0.3" height="15.0" fill="rgb(249,149,0)" rx="2" ry="2" />
+<text  x="16.33" y="487.5" ></text>
+</g>
+<g >
+<title>find_live (512 samples, 1.28%)</title><rect x="1423.0" y="461" width="20.3" height="15.0" fill="rgb(96,207,207)" rx="2" ry="2" />
+<text  x="1425.99" y="471.5" ></text>
+</g>
+<g >
+<title>call_once&lt;tachyon::LatencyClock::init()::&lt;lambda()&gt; &gt; (100 samples, 0.25%)</title><rect x="1585.9" y="637" width="3.9" height="15.0" fill="rgb(79,191,191)" rx="2" ry="2" />
+<text  x="1588.88" y="647.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel* std::uninitialized_fill_n&lt;tachyon::PriceLevel*, unsigned long, tachyon::PriceLevel&gt; (4 samples, 0.01%)</title><rect x="35.4" y="477" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.38" y="487.5" ></text>
+</g>
+<g >
+<title>tlb_batch_pages_flush (9 samples, 0.02%)</title><rect x="1545.2" y="141" width="0.4" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1548.22" y="151.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (22 samples, 0.06%)</title><rect x="76.6" y="285" width="0.8" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="79.56" y="295.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::assign (98 samples, 0.25%)</title><rect x="71.2" y="461" width="3.9" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="471.5" ></text>
+</g>
+<g >
+<title>get_mem_cgroup_from_mm (5 samples, 0.01%)</title><rect x="13.0" y="477" width="0.2" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="16.05" y="487.5" ></text>
+</g>
+<g >
+<title>irq_exit_rcu (3 samples, 0.01%)</title><rect x="1092.9" y="397" width="0.1" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1095.88" y="407.5" ></text>
+</g>
+<g >
+<title>void std::_Construct&lt;tachyon::Order&gt; (23 samples, 0.06%)</title><rect x="77.5" y="365" width="0.9" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="80.51" y="375.5" ></text>
+</g>
+<g >
+<title>find_live (4,529 samples, 11.35%)</title><rect x="997.9" y="461" width="179.4" height="15.0" fill="rgb(96,207,207)" rx="2" ry="2" />
+<text  x="1000.94" y="471.5" >find_live</text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (398 samples, 1.00%)</title><rect x="112.7" y="461" width="15.8" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="115.71" y="471.5" ></text>
+</g>
+<g >
+<title>unsigned int const&amp; std::min&lt;unsigned int&gt; (202 samples, 0.51%)</title><rect x="881.9" y="429" width="8.0" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="884.88" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::LatencyClock::init (100 samples, 0.25%)</title><rect x="1585.9" y="653" width="3.9" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1588.88" y="663.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (43 samples, 0.11%)</title><rect x="72.9" y="253" width="1.7" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="75.88" y="263.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::reduce (36 samples, 0.09%)</title><rect x="358.3" y="445" width="1.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="361.28" y="455.5" ></text>
+</g>
+<g >
+<title>__folio_alloc (9 samples, 0.02%)</title><rect x="74.2" y="205" width="0.4" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="77.22" y="215.5" ></text>
+</g>
+<g >
+<title>free_pages_and_swap_cache (3 samples, 0.01%)</title><rect x="10.3" y="461" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="13.32" y="471.5" ></text>
+</g>
+<g >
+<title>folio_batch_move_lru (10 samples, 0.03%)</title><rect x="1544.8" y="125" width="0.4" height="15.0" fill="rgb(249,149,0)" rx="2" ry="2" />
+<text  x="1547.78" y="135.5" ></text>
+</g>
+<g >
+<title>charge_memcg (23 samples, 0.06%)</title><rect x="73.1" y="205" width="0.9" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="76.07" y="215.5" ></text>
+</g>
+<g >
+<title>unmap_single_vma (10 samples, 0.03%)</title><rect x="10.4" y="477" width="0.4" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="13.44" y="487.5" ></text>
+</g>
+<g >
+<title>OrderBook (182 samples, 0.46%)</title><rect x="71.2" y="477" width="7.2" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="74.21" y="487.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (59 samples, 0.15%)</title><rect x="1538.3" y="461" width="2.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1541.29" y="471.5" ></text>
+</g>
+<g >
+<title>__libc_start_call_main (39,894 samples, 99.97%)</title><rect x="10.3" y="685" width="1579.6" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="13.32" y="695.5" >__libc_start_call_main</text>
+</g>
+<g >
+<title>(anonymous namespace)::stream()::{lambda()#1}::operator() (942 samples, 2.36%)</title><rect x="10.9" y="637" width="37.3" height="15.0" fill="rgb(217,217,65)" rx="2" ry="2" />
+<text  x="13.87" y="647.5" >(an..</text>
+</g>
+<g >
+<title>clear_page_erms (5 samples, 0.01%)</title><rect x="77.2" y="221" width="0.2" height="15.0" fill="rgb(217,117,0)" rx="2" ry="2" />
+<text  x="80.23" y="231.5" ></text>
+</g>
+<g >
+<title>__folio_alloc (5 samples, 0.01%)</title><rect x="77.2" y="253" width="0.2" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="80.23" y="263.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (7 samples, 0.02%)</title><rect x="78.1" y="285" width="0.3" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="81.10" y="295.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::next (5 samples, 0.01%)</title><rect x="47.7" y="573" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.69" y="583.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (8 samples, 0.02%)</title><rect x="74.2" y="189" width="0.3" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="77.22" y="199.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (23 samples, 0.06%)</title><rect x="76.5" y="317" width="0.9" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="79.52" y="327.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (3 samples, 0.01%)</title><rect x="35.5" y="445" width="0.2" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="38.54" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::TscClock::calibrate (100 samples, 0.25%)</title><rect x="1585.9" y="493" width="3.9" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="1588.88" y="503.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::Order, std::allocator&lt;tachyon::Order&gt; &gt;::_M_default_initialize (3 samples, 0.01%)</title><rect x="35.7" y="541" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.66" y="551.5" ></text>
+</g>
+<g >
+<title>rcu_core (4 samples, 0.01%)</title><rect x="1192.5" y="349" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1195.51" y="359.5" ></text>
+</g>
+<g >
+<title>__default_morecore@GLIBC_2.2.5 (5 samples, 0.01%)</title><rect x="75.6" y="285" width="0.2" height="15.0" fill="rgb(233,99,99)" rx="2" ry="2" />
+<text  x="78.57" y="295.5" ></text>
+</g>
+<g >
+<title>make_unique&lt;tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;, tachyon::BookConfig, (anonymous namespace)::CountingSink&amp;&gt; (182 samples, 0.46%)</title><rect x="71.2" y="493" width="7.2" height="15.0" fill="rgb(70,183,183)" rx="2" ry="2" />
+<text  x="74.21" y="503.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (3 samples, 0.01%)</title><rect x="71.3" y="141" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="74.29" y="151.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::~_Vector_base (54 samples, 0.14%)</title><rect x="1544.3" y="413" width="2.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1547.31" y="423.5" ></text>
+</g>
+<g >
+<title>to_index (174 samples, 0.44%)</title><rect x="989.9" y="445" width="6.9" height="15.0" fill="rgb(86,198,198)" rx="2" ry="2" />
+<text  x="992.94" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::push_back (1,081 samples, 2.71%)</title><rect x="626.3" y="429" width="42.8" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="629.30" y="439.5" >tach..</text>
+</g>
+<g >
+<title>asm_exc_page_fault (598 samples, 1.50%)</title><rect x="11.5" y="589" width="23.6" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="14.47" y="599.5" >a..</text>
+</g>
+<g >
+<title>__x64_sys_brk (5 samples, 0.01%)</title><rect x="75.6" y="205" width="0.2" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="78.57" y="215.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (4 samples, 0.01%)</title><rect x="1233.6" y="429" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1236.64" y="439.5" ></text>
+</g>
+<g >
+<title>sysvec_hyperv_stimer0 (4 samples, 0.01%)</title><rect x="626.1" y="397" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="629.14" y="407.5" ></text>
+</g>
+<g >
+<title>_int_memalign (5 samples, 0.01%)</title><rect x="71.2" y="253" width="0.2" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="74.21" y="263.5" ></text>
+</g>
+<g >
+<title>tachyon::Order* std::__uninitialized_default_n_1&lt;false&gt;::__uninit_default_n&lt;tachyon::Order*, unsigned long&gt; (3 samples, 0.01%)</title><rect x="35.7" y="493" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.66" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::now_ns (100 samples, 0.25%)</title><rect x="1585.9" y="477" width="3.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1588.88" y="487.5" ></text>
+</g>
+<g >
+<title>std::function&lt;void (int)&gt;::operator() (38,829 samples, 97.31%)</title><rect x="48.3" y="557" width="1537.5" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="51.33" y="567.5" >std::function&lt;void (int)&gt;::operator()</text>
+</g>
+<g >
+<title>asm_sysvec_hyperv_stimer0 (4 samples, 0.01%)</title><rect x="626.1" y="413" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="629.14" y="423.5" ></text>
+</g>
+<g >
+<title>__rmqueue_pcplist (8 samples, 0.02%)</title><rect x="34.4" y="429" width="0.3" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="37.43" y="439.5" ></text>
+</g>
+<g >
+<title>__invoke_impl&lt;void, tachyon::LatencyClock::init()::&lt;lambda()&gt; &gt; (100 samples, 0.25%)</title><rect x="1585.9" y="525" width="3.9" height="15.0" fill="rgb(82,195,195)" rx="2" ry="2" />
+<text  x="1588.88" y="535.5" ></text>
+</g>
+<g >
+<title>do_syscall_64 (5 samples, 0.01%)</title><rect x="75.6" y="237" width="0.2" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="78.57" y="247.5" ></text>
+</g>
+<g >
+<title>tachyon::Order* std::__uninitialized_default_n_1&lt;false&gt;::__uninit_default_n&lt;tachyon::Order*, unsigned long&gt; (64 samples, 0.16%)</title><rect x="75.9" y="381" width="2.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="78.89" y="391.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;::match (6 samples, 0.02%)</title><rect x="795.2" y="413" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="798.21" y="423.5" ></text>
+</g>
+<g >
+<title>~unique_ptr (55 samples, 0.14%)</title><rect x="1544.3" y="493" width="2.2" height="15.0" fill="rgb(86,198,198)" rx="2" ry="2" />
+<text  x="1547.31" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (87 samples, 0.22%)</title><rect x="557.7" y="413" width="3.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="560.68" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;tachyon::flowgen::FlowGenerator::NullSink&gt; (48 samples, 0.12%)</title><rect x="39.7" y="589" width="1.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="42.70" y="599.5" ></text>
+</g>
+<g >
+<title>tlb_batch_pages_flush (3 samples, 0.01%)</title><rect x="10.3" y="477" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="13.32" y="487.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (4 samples, 0.01%)</title><rect x="35.4" y="397" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="38.38" y="407.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel* std::__uninitialized_fill_n&lt;false&gt;::__uninit_fill_n&lt;tachyon::PriceLevel*, unsigned long, tachyon::PriceLevel&gt; (93 samples, 0.23%)</title><rect x="71.4" y="349" width="3.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="74.41" y="359.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::vector (98 samples, 0.25%)</title><rect x="71.2" y="413" width="3.9" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::slot_index (197 samples, 0.49%)</title><rect x="349.1" y="413" width="7.8" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="352.13" y="423.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (47 samples, 0.12%)</title><rect x="352.1" y="397" width="1.9" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="355.14" y="407.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (4 samples, 0.01%)</title><rect x="78.2" y="253" width="0.1" height="15.0" fill="rgb(221,121,0)" rx="2" ry="2" />
+<text  x="81.18" y="263.5" ></text>
+</g>
+<g >
+<title>lru_add_drain_cpu (10 samples, 0.03%)</title><rect x="1544.8" y="141" width="0.4" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1547.78" y="151.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (3 samples, 0.01%)</title><rect x="1546.2" y="61" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="1549.21" y="71.5" ></text>
+</g>
+<g >
+<title>operator (55 samples, 0.14%)</title><rect x="1544.3" y="477" width="2.2" height="15.0" fill="rgb(101,211,211)" rx="2" ry="2" />
+<text  x="1547.31" y="487.5" ></text>
+</g>
+<g >
+<title>std::allocator&lt;tachyon::PriceLevel&gt;::deallocate (54 samples, 0.14%)</title><rect x="1544.3" y="365" width="2.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1547.31" y="375.5" ></text>
+</g>
+<g >
+<title>_compound_head (6 samples, 0.02%)</title><rect x="10.4" y="461" width="0.3" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="13.44" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::OrderIdMap (3 samples, 0.01%)</title><rect x="35.5" y="573" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.54" y="583.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot* std::__uninitialized_default_n&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot*, unsigned long&gt; (3 samples, 0.01%)</title><rect x="35.5" y="509" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.54" y="519.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (15 samples, 0.04%)</title><rect x="376.7" y="445" width="0.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="379.69" y="455.5" ></text>
+</g>
+<g >
+<title>clear_page_erms (507 samples, 1.27%)</title><rect x="14.2" y="445" width="20.1" height="15.0" fill="rgb(217,117,0)" rx="2" ry="2" />
+<text  x="17.24" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::erase (1,226 samples, 3.07%)</title><rect x="795.4" y="413" width="48.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="798.45" y="423.5" >tach..</text>
+</g>
+<g >
+<title>__tlb_remove_page_size (4 samples, 0.01%)</title><rect x="1546.2" y="109" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1549.17" y="119.5" ></text>
+</g>
+<g >
+<title>release_pages (9 samples, 0.02%)</title><rect x="1545.2" y="109" width="0.4" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1548.22" y="119.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::assign (4 samples, 0.01%)</title><rect x="35.4" y="573" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.38" y="583.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::find (3 samples, 0.01%)</title><rect x="37.3" y="605" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="40.28" y="615.5" ></text>
+</g>
+<g >
+<title>__munmap (13 samples, 0.03%)</title><rect x="10.3" y="637" width="0.5" height="15.0" fill="rgb(236,102,102)" rx="2" ry="2" />
+<text  x="13.32" y="647.5" ></text>
+</g>
+<g >
+<title>unmap_page_range (10 samples, 0.03%)</title><rect x="1546.0" y="125" width="0.4" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1549.05" y="135.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_fill_assign (4 samples, 0.01%)</title><rect x="35.4" y="557" width="0.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.38" y="567.5" ></text>
+</g>
+<g >
+<title>clear_page_erms (3 samples, 0.01%)</title><rect x="74.3" y="173" width="0.1" height="15.0" fill="rgb(217,117,0)" rx="2" ry="2" />
+<text  x="77.30" y="183.5" ></text>
+</g>
+<g >
+<title>rcu_core (3 samples, 0.01%)</title><rect x="626.2" y="317" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="629.18" y="327.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (526 samples, 1.32%)</title><rect x="14.0" y="493" width="20.8" height="15.0" fill="rgb(221,121,0)" rx="2" ry="2" />
+<text  x="17.00" y="503.5" ></text>
+</g>
+<g >
+<title>free_unref_page_list (3 samples, 0.01%)</title><rect x="1545.5" y="93" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1548.46" y="103.5" ></text>
+</g>
+<g >
+<title>add_market (1,141 samples, 2.86%)</title><rect x="332.1" y="477" width="45.2" height="15.0" fill="rgb(90,202,202)" rx="2" ry="2" />
+<text  x="335.11" y="487.5" >add_..</text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (3 samples, 0.01%)</title><rect x="10.7" y="333" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="13.71" y="343.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot* std::__uninitialized_default_n_1&lt;false&gt;::__uninit_default_n&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot*, unsigned long&gt; (7 samples, 0.02%)</title><rect x="75.1" y="381" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="78.09" y="391.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::release (8 samples, 0.02%)</title><rect x="38.4" y="557" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="41.43" y="567.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;tachyon::flowgen::FlowGenerator::NullSink&gt; (104 samples, 0.26%)</title><rect x="37.5" y="605" width="4.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="40.48" y="615.5" ></text>
+</g>
+<g >
+<title>main (39,880 samples, 99.94%)</title><rect x="10.8" y="669" width="1579.1" height="15.0" fill="rgb(219,79,79)" rx="2" ry="2" />
+<text  x="13.83" y="679.5" >main</text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::below (5 samples, 0.01%)</title><rect x="47.7" y="589" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.69" y="599.5" ></text>
+</g>
+<g >
+<title>remove_resting (2,356 samples, 5.90%)</title><rect x="1444.4" y="461" width="93.3" height="15.0" fill="rgb(98,209,209)" rx="2" ry="2" />
+<text  x="1447.37" y="471.5" >remove_rest..</text>
+</g>
+<g >
+<title>_mid_memalign.isra.0 (5 samples, 0.01%)</title><rect x="71.2" y="269" width="0.2" height="15.0" fill="rgb(226,88,88)" rx="2" ry="2" />
+<text  x="74.21" y="279.5" ></text>
+</g>
+<g >
+<title>find_next_best (42 samples, 0.11%)</title><rect x="343.2" y="429" width="1.6" height="15.0" fill="rgb(96,207,207)" rx="2" ry="2" />
+<text  x="346.15" y="439.5" ></text>
+</g>
+<g >
+<title>_dl_sysdep_start (6 samples, 0.02%)</title><rect x="10.0" y="685" width="0.3" height="15.0" fill="rgb(244,114,114)" rx="2" ry="2" />
+<text  x="13.04" y="695.5" ></text>
+</g>
+<g >
+<title>__pthread_once_slow (100 samples, 0.25%)</title><rect x="1585.9" y="605" width="3.9" height="15.0" fill="rgb(233,99,99)" rx="2" ry="2" />
+<text  x="1588.88" y="615.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::add_market (4 samples, 0.01%)</title><rect x="37.5" y="589" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="40.48" y="599.5" ></text>
+</g>
+<g >
+<title>rcu_core_si (3 samples, 0.01%)</title><rect x="626.2" y="333" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="629.18" y="343.5" ></text>
+</g>
+<g >
+<title>irq_exit_rcu (7 samples, 0.02%)</title><rect x="997.7" y="445" width="0.2" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1000.66" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::remove (13 samples, 0.03%)</title><rect x="1528.0" y="445" width="0.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1530.99" y="455.5" ></text>
+</g>
+<g >
+<title>_raw_spin_unlock_irqrestore (5 samples, 0.01%)</title><rect x="1545.3" y="93" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1548.26" y="103.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (566 samples, 1.42%)</title><rect x="12.5" y="525" width="22.4" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="15.45" y="535.5" >_..</text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;::match (16 samples, 0.04%)</title><rect x="339.9" y="429" width="0.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="342.95" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::below (9 samples, 0.02%)</title><rect x="42.2" y="589" width="0.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="45.23" y="599.5" ></text>
+</g>
+<g >
+<title>__mem_cgroup_charge (14 samples, 0.04%)</title><rect x="12.7" y="493" width="0.5" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="15.69" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::insert (3 samples, 0.01%)</title><rect x="40.8" y="541" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="43.80" y="551.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::range (8 samples, 0.02%)</title><rect x="47.4" y="589" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.38" y="599.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (3 samples, 0.01%)</title><rect x="35.5" y="477" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="38.54" y="487.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (4 samples, 0.01%)</title><rect x="35.4" y="381" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="38.38" y="391.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::next (8 samples, 0.02%)</title><rect x="42.3" y="573" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="45.27" y="583.5" ></text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (5 samples, 0.01%)</title><rect x="75.6" y="253" width="0.2" height="15.0" fill="rgb(245,145,0)" rx="2" ry="2" />
+<text  x="78.57" y="263.5" ></text>
+</g>
+<g >
+<title>benchmark::internal::BenchmarkRunner::DoNIterations (38,829 samples, 97.31%)</title><rect x="48.3" y="589" width="1537.5" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="51.33" y="599.5" >benchmark::internal::BenchmarkRunner::DoNIterations</text>
+</g>
+<g >
+<title>__handle_mm_fault (4 samples, 0.01%)</title><rect x="71.3" y="157" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="74.25" y="167.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::range (11 samples, 0.03%)</title><rect x="41.6" y="589" width="0.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="44.60" y="599.5" ></text>
+</g>
+<g >
+<title>do_vmi_align_munmap (53 samples, 0.13%)</title><rect x="1544.3" y="189" width="2.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="1547.35" y="199.5" ></text>
+</g>
+<g >
+<title>tlb_finish_mmu (10 samples, 0.03%)</title><rect x="1545.2" y="157" width="0.4" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1548.18" y="167.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::Command, std::allocator&lt;tachyon::Command&gt; &gt;::push_back (618 samples, 1.55%)</title><rect x="10.9" y="621" width="24.5" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="13.91" y="631.5" >s..</text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (57 samples, 0.14%)</title><rect x="805.8" y="397" width="2.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="808.78" y="407.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::_M_default_initialize (3 samples, 0.01%)</title><rect x="35.5" y="541" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.54" y="551.5" ></text>
+</g>
+<g >
+<title>asm_exc_page_fault (3 samples, 0.01%)</title><rect x="75.8" y="285" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="78.77" y="295.5" ></text>
+</g>
+<g >
+<title>find_next_best (7 samples, 0.02%)</title><rect x="1233.4" y="429" width="0.2" height="15.0" fill="rgb(96,207,207)" rx="2" ry="2" />
+<text  x="1236.37" y="439.5" ></text>
+</g>
+<g >
+<title>__irq_exit_rcu (3 samples, 0.01%)</title><rect x="1092.9" y="381" width="0.1" height="15.0" fill="rgb(225,125,0)" rx="2" ry="2" />
+<text  x="1095.88" y="391.5" ></text>
+</g>
+<g >
+<title>unmap_vmas (22 samples, 0.06%)</title><rect x="1545.6" y="157" width="0.8" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="1548.57" y="167.5" ></text>
+</g>
+<g >
+<title>sysvec_hyperv_stimer0 (4 samples, 0.01%)</title><rect x="1092.9" y="413" width="0.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1095.88" y="423.5" ></text>
+</g>
+<g >
+<title>_dl_start_user (8 samples, 0.02%)</title><rect x="10.0" y="717" width="0.3" height="15.0" fill="rgb(244,114,114)" rx="2" ry="2" />
+<text  x="13.00" y="727.5" ></text>
+</g>
+<g >
+<title>__brk (5 samples, 0.01%)</title><rect x="75.6" y="269" width="0.2" height="15.0" fill="rgb(235,101,101)" rx="2" ry="2" />
+<text  x="78.57" y="279.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (7 samples, 0.02%)</title><rect x="997.7" y="413" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1000.66" y="423.5" ></text>
+</g>
+<g >
+<title>level_emptied (13 samples, 0.03%)</title><rect x="1233.3" y="445" width="0.5" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="1236.29" y="455.5" ></text>
+</g>
+<g >
+<title>__mod_lruvec_state (4 samples, 0.01%)</title><rect x="13.6" y="461" width="0.2" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="16.64" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (83 samples, 0.21%)</title><rect x="43.4" y="573" width="3.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="46.38" y="583.5" ></text>
+</g>
+<g >
+<title>improves_best (237 samples, 0.59%)</title><rect x="532.7" y="429" width="9.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="535.69" y="439.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (4 samples, 0.01%)</title><rect x="35.4" y="365" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="38.38" y="375.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;::match (29 samples, 0.07%)</title><rect x="845.2" y="429" width="1.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="848.18" y="439.5" ></text>
+</g>
+<g >
+<title>do_brk_flags (3 samples, 0.01%)</title><rect x="75.6" y="173" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="78.57" y="183.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::level_at (7 samples, 0.02%)</title><rect x="38.2" y="557" width="0.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="41.15" y="567.5" ></text>
+</g>
+<g >
+<title>~OrderBook (55 samples, 0.14%)</title><rect x="1544.3" y="461" width="2.2" height="15.0" fill="rgb(89,201,201)" rx="2" ry="2" />
+<text  x="1547.31" y="471.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (3 samples, 0.01%)</title><rect x="35.5" y="429" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="38.54" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::slot_index (993 samples, 2.49%)</title><rect x="108.6" y="477" width="39.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="111.63" y="487.5" >tac..</text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (3 samples, 0.01%)</title><rect x="41.4" y="541" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="44.44" y="551.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::erase (304 samples, 0.76%)</title><rect x="344.9" y="429" width="12.0" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="347.89" y="439.5" ></text>
+</g>
+<g >
+<title>_start (39,895 samples, 99.98%)</title><rect x="10.3" y="717" width="1579.7" height="15.0" fill="rgb(233,98,98)" rx="2" ry="2" />
+<text  x="13.32" y="727.5" >_start</text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (49 samples, 0.12%)</title><rect x="374.7" y="445" width="2.0" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="377.75" y="455.5" ></text>
+</g>
+<g >
+<title>std::once_flag::_Prepare_execution::_Prepare_execution&lt;std::call_once&lt;tachyon::LatencyClock::init()::{lambda()#1}&gt;(std::once_flag&amp;, tachyon::LatencyClock::init()::{lambda()#1}&amp;&amp;)::{lambda()#1}&gt;(tachyon::LatencyClock::init()::{lambda()#1}&amp;)::{lambda()#1}::_FUN (100 samples, 0.25%)</title><rect x="1585.9" y="589" width="3.9" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="1588.88" y="599.5" ></text>
+</g>
+<g >
+<title>handle_softirqs (4 samples, 0.01%)</title><rect x="626.1" y="349" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="629.14" y="359.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (167 samples, 0.42%)</title><rect x="1412.4" y="461" width="6.6" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1415.38" y="471.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::_M_default_initialize (7 samples, 0.02%)</title><rect x="75.1" y="429" width="0.3" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.09" y="439.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (563 samples, 1.41%)</title><rect x="12.5" y="509" width="22.3" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="15.53" y="519.5" >d..</text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::OrderBook (10 samples, 0.03%)</title><rect x="35.4" y="589" width="0.4" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="38.38" y="599.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::operator[] (1,026 samples, 2.57%)</title><rect x="1192.7" y="429" width="40.6" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1195.66" y="439.5" >std..</text>
+</g>
+<g >
+<title>level_at (45 samples, 0.11%)</title><rect x="340.9" y="445" width="1.8" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="343.90" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel* std::__uninitialized_fill_n_a&lt;tachyon::PriceLevel*, unsigned long, tachyon::PriceLevel, tachyon::PriceLevel&gt; (93 samples, 0.23%)</title><rect x="71.4" y="381" width="3.7" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="74.41" y="391.5" ></text>
+</g>
+<g >
+<title>__invoke&lt;tachyon::LatencyClock::init()::&lt;lambda()&gt; &gt; (100 samples, 0.25%)</title><rect x="1585.9" y="541" width="3.9" height="15.0" fill="rgb(82,195,195)" rx="2" ry="2" />
+<text  x="1588.88" y="551.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel* std::__uninitialized_fill_n&lt;false&gt;::__uninit_fill_n&lt;tachyon::PriceLevel*, unsigned long, tachyon::PriceLevel&gt; (4 samples, 0.01%)</title><rect x="35.4" y="461" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.38" y="471.5" ></text>
+</g>
+<g >
+<title>asm_sysvec_hyperv_stimer0 (7 samples, 0.02%)</title><rect x="997.7" y="477" width="0.2" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1000.66" y="487.5" ></text>
+</g>
+<g >
+<title>get_page_from_freelist (12 samples, 0.03%)</title><rect x="34.3" y="445" width="0.5" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="37.31" y="455.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (16 samples, 0.04%)</title><rect x="77.8" y="333" width="0.6" height="15.0" fill="rgb(235,135,0)" rx="2" ry="2" />
+<text  x="80.79" y="343.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::range (3 samples, 0.01%)</title><rect x="47.9" y="605" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="50.89" y="615.5" ></text>
+</g>
+<g >
+<title>free_pages_and_swap_cache (9 samples, 0.02%)</title><rect x="1545.2" y="125" width="0.4" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="1548.22" y="135.5" ></text>
+</g>
+<g >
+<title>irq_exit_rcu (4 samples, 0.01%)</title><rect x="1192.5" y="413" width="0.2" height="15.0" fill="rgb(233,133,0)" rx="2" ry="2" />
+<text  x="1195.51" y="423.5" ></text>
+</g>
+<g >
+<title>do_vmi_align_munmap (13 samples, 0.03%)</title><rect x="10.3" y="525" width="0.5" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="13.32" y="535.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::OrderIdMap (7 samples, 0.02%)</title><rect x="75.1" y="461" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="78.09" y="471.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (11 samples, 0.03%)</title><rect x="37.6" y="541" width="0.5" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="40.64" y="551.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::operator[] (928 samples, 2.33%)</title><rect x="750.2" y="413" width="36.7" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="753.19" y="423.5" >std..</text>
+</g>
+<g >
+<title>decltype (::new ((void*)(0)) tachyon::Command((declval&lt;tachyon::Command&gt;)())) std::construct_at&lt;tachyon::Command, tachyon::Command&gt; (6 samples, 0.02%)</title><rect x="35.1" y="573" width="0.3" height="15.0" fill="rgb(104,215,215)" rx="2" ry="2" />
+<text  x="38.14" y="583.5" ></text>
+</g>
+<g >
+<title>tachyon::Order* std::__uninitialized_default_n_a&lt;tachyon::Order*, unsigned long, tachyon::Order&gt; (64 samples, 0.16%)</title><rect x="75.9" y="413" width="2.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="78.89" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::remove (2,843 samples, 7.12%)</title><rect x="1240.7" y="445" width="112.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1243.65" y="455.5" >tachyon::Pric..</text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::~vector (54 samples, 0.14%)</title><rect x="1544.3" y="429" width="2.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1547.31" y="439.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (4 samples, 0.01%)</title><rect x="35.4" y="413" width="0.1" height="15.0" fill="rgb(235,135,0)" rx="2" ry="2" />
+<text  x="38.38" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::empty (8 samples, 0.02%)</title><rect x="344.5" y="413" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="347.50" y="423.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;tachyon::flowgen::FlowGenerator::NullSink&gt;::find_live (11 samples, 0.03%)</title><rect x="37.6" y="573" width="0.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="40.64" y="583.5" ></text>
+</g>
+<g >
+<title>alloc_pages (4 samples, 0.01%)</title><rect x="1546.2" y="77" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="1549.17" y="87.5" ></text>
+</g>
+<g >
+<title>operator (100 samples, 0.25%)</title><rect x="1585.9" y="573" width="3.9" height="15.0" fill="rgb(101,211,211)" rx="2" ry="2" />
+<text  x="1588.88" y="583.5" ></text>
+</g>
+<g >
+<title>on_event (28 samples, 0.07%)</title><rect x="1443.3" y="461" width="1.1" height="15.0" fill="rgb(98,209,209)" rx="2" ry="2" />
+<text  x="1446.26" y="471.5" ></text>
+</g>
+<g >
+<title>free_unref_page_list (3 samples, 0.01%)</title><rect x="10.7" y="381" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="13.71" y="391.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (3 samples, 0.01%)</title><rect x="35.5" y="397" width="0.2" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="38.54" y="407.5" ></text>
+</g>
+<g >
+<title>void std::allocator_traits&lt;std::allocator&lt;tachyon::Command&gt; &gt;::construct&lt;tachyon::Command, tachyon::Command&gt; (6 samples, 0.02%)</title><rect x="35.1" y="589" width="0.3" height="15.0" fill="rgb(84,196,196)" rx="2" ry="2" />
+<text  x="38.14" y="599.5" ></text>
+</g>
+<g >
+<title>benchmark::RunSpecifiedBenchmarks (38,835 samples, 97.32%)</title><rect x="48.2" y="653" width="1537.7" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="51.21" y="663.5" >benchmark::RunSpecifiedBenchmarks</text>
+</g>
+<g >
+<title>__handle_mm_fault (23 samples, 0.06%)</title><rect x="76.5" y="301" width="0.9" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="79.52" y="311.5" ></text>
+</g>
+<g >
+<title>tachyon::FibonacciHash::slot (21 samples, 0.05%)</title><rect x="45.8" y="541" width="0.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="48.83" y="551.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::vector (3 samples, 0.01%)</title><rect x="35.5" y="557" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="38.54" y="567.5" ></text>
+</g>
+<g >
+<title>reduce (3,072 samples, 7.70%)</title><rect x="1419.0" y="477" width="121.6" height="15.0" fill="rgb(95,206,206)" rx="2" ry="2" />
+<text  x="1421.99" y="487.5" >reduce</text>
+</g>
+<g >
+<title>std::allocator&lt;tachyon::PriceLevel&gt;::allocate (5 samples, 0.01%)</title><rect x="71.2" y="333" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="343.5" ></text>
+</g>
+<g >
+<title>__split_vma (7 samples, 0.02%)</title><rect x="1544.4" y="173" width="0.3" height="15.0" fill="rgb(227,127,0)" rx="2" ry="2" />
+<text  x="1547.39" y="183.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (5 samples, 0.01%)</title><rect x="75.6" y="221" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="78.57" y="231.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (95 samples, 0.24%)</title><rect x="669.1" y="429" width="3.8" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="672.10" y="439.5" ></text>
+</g>
+<g >
+<title>__handle_mm_fault (3 samples, 0.01%)</title><rect x="35.5" y="413" width="0.2" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="38.54" y="423.5" ></text>
+</g>
+<g >
+<title>exc_page_fault (3 samples, 0.01%)</title><rect x="35.5" y="461" width="0.2" height="15.0" fill="rgb(235,135,0)" rx="2" ry="2" />
+<text  x="38.54" y="471.5" ></text>
+</g>
+<g >
+<title>unmap_region.constprop.0 (13 samples, 0.03%)</title><rect x="10.3" y="509" width="0.5" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="13.32" y="519.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (37 samples, 0.09%)</title><rect x="76.0" y="333" width="1.5" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="79.04" y="343.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::next (11 samples, 0.03%)</title><rect x="41.6" y="557" width="0.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="44.60" y="567.5" ></text>
+</g>
+<g >
+<title>tlb_finish_mmu (3 samples, 0.01%)</title><rect x="10.3" y="493" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="13.32" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel::empty (173 samples, 0.43%)</title><rect x="1233.8" y="445" width="6.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1236.80" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderBook&lt;(anonymous namespace)::CountingSink&gt;::match (5,440 samples, 13.63%)</title><rect x="674.5" y="445" width="215.4" height="15.0" fill="rgb(205,205,61)" rx="2" ry="2" />
+<text  x="677.48" y="455.5" >tachyon::OrderBook&lt;(anonymou..</text>
+</g>
+<g >
+<title>lru_add_drain (10 samples, 0.03%)</title><rect x="1544.8" y="157" width="0.4" height="15.0" fill="rgb(223,123,0)" rx="2" ry="2" />
+<text  x="1547.78" y="167.5" ></text>
+</g>
+<g >
+<title>operator new (5 samples, 0.01%)</title><rect x="71.2" y="301" width="0.2" height="15.0" fill="rgb(246,118,118)" rx="2" ry="2" />
+<text  x="74.21" y="311.5" ></text>
+</g>
+<g >
+<title>folio_lruvec_lock_irqsave (4 samples, 0.01%)</title><rect x="1545.0" y="109" width="0.2" height="15.0" fill="rgb(249,149,0)" rx="2" ry="2" />
+<text  x="1548.02" y="119.5" ></text>
+</g>
+<g >
+<title>std::__new_allocator&lt;tachyon::PriceLevel&gt;::deallocate (54 samples, 0.14%)</title><rect x="1544.3" y="349" width="2.1" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="1547.31" y="359.5" ></text>
+</g>
+<g >
+<title>handle_mm_fault (44 samples, 0.11%)</title><rect x="72.9" y="269" width="1.7" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="75.88" y="279.5" ></text>
+</g>
+<g >
+<title>folio_add_lru_vma (6 samples, 0.02%)</title><rect x="13.3" y="493" width="0.3" height="15.0" fill="rgb(249,149,0)" rx="2" ry="2" />
+<text  x="16.33" y="503.5" ></text>
+</g>
+<g >
+<title>(anonymous namespace)::stream (943 samples, 2.36%)</title><rect x="10.9" y="653" width="37.3" height="15.0" fill="rgb(217,217,65)" rx="2" ry="2" />
+<text  x="13.87" y="663.5" >(an..</text>
+</g>
+<g >
+<title>entry_SYSCALL_64_after_hwframe (54 samples, 0.14%)</title><rect x="1544.3" y="269" width="2.1" height="15.0" fill="rgb(245,145,0)" rx="2" ry="2" />
+<text  x="1547.31" y="279.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::operator[] (364 samples, 0.91%)</title><rect x="938.9" y="429" width="14.4" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="941.86" y="439.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (512 samples, 1.28%)</title><rect x="1423.0" y="445" width="20.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1425.99" y="455.5" ></text>
+</g>
+<g >
+<title>x64_sys_call (54 samples, 0.14%)</title><rect x="1544.3" y="237" width="2.1" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1547.31" y="247.5" ></text>
+</g>
+<g >
+<title>unmap_vmas (10 samples, 0.03%)</title><rect x="10.4" y="493" width="0.4" height="15.0" fill="rgb(238,138,0)" rx="2" ry="2" />
+<text  x="13.44" y="503.5" ></text>
+</g>
+<g >
+<title>malloc (9 samples, 0.02%)</title><rect x="75.5" y="317" width="0.4" height="15.0" fill="rgb(226,89,89)" rx="2" ry="2" />
+<text  x="78.53" y="327.5" ></text>
+</g>
+<g >
+<title>free_unref_page_commit (3 samples, 0.01%)</title><rect x="10.7" y="365" width="0.1" height="15.0" fill="rgb(240,140,0)" rx="2" ry="2" />
+<text  x="13.71" y="375.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel* std::__do_uninit_fill_n&lt;tachyon::PriceLevel*, unsigned long, tachyon::PriceLevel&gt; (4 samples, 0.01%)</title><rect x="35.4" y="445" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.38" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::find (11 samples, 0.03%)</title><rect x="37.6" y="557" width="0.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="40.64" y="567.5" ></text>
+</g>
+<g >
+<title>tachyon::PriceLevel* std::__uninitialized_fill_n_a&lt;tachyon::PriceLevel*, unsigned long, tachyon::PriceLevel, tachyon::PriceLevel&gt; (4 samples, 0.01%)</title><rect x="35.4" y="493" width="0.1" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="38.38" y="503.5" ></text>
+</g>
+<g >
+<title>rcu_core_si (4 samples, 0.01%)</title><rect x="1192.5" y="365" width="0.2" height="15.0" fill="rgb(237,137,0)" rx="2" ry="2" />
+<text  x="1195.51" y="375.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot* std::__uninitialized_default_n_a&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot*, unsigned long, tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; (7 samples, 0.02%)</title><rect x="75.1" y="413" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="78.09" y="423.5" ></text>
+</g>
+<g >
+<title>do_user_addr_fault (3 samples, 0.01%)</title><rect x="75.8" y="253" width="0.1" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="78.77" y="263.5" ></text>
+</g>
+<g >
+<title>vma_alloc_folio (4 samples, 0.01%)</title><rect x="35.4" y="333" width="0.1" height="15.0" fill="rgb(221,121,0)" rx="2" ry="2" />
+<text  x="38.38" y="343.5" ></text>
+</g>
+<g >
+<title>std::_Vector_base&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::_M_create_storage (5 samples, 0.01%)</title><rect x="71.2" y="381" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="74.21" y="391.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::PriceLevel, std::allocator&lt;tachyon::PriceLevel&gt; &gt;::operator[] (7 samples, 0.02%)</title><rect x="38.2" y="541" width="0.2" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="41.15" y="551.5" ></text>
+</g>
+<g >
+<title>level_emptied (56 samples, 0.14%)</title><rect x="342.7" y="445" width="2.2" height="15.0" fill="rgb(82,194,194)" rx="2" ry="2" />
+<text  x="345.68" y="455.5" ></text>
+</g>
+<g >
+<title>tlb_batch_pages_flush (4 samples, 0.01%)</title><rect x="10.7" y="429" width="0.1" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="13.67" y="439.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (4 samples, 0.01%)</title><rect x="35.4" y="301" width="0.1" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="38.38" y="311.5" ></text>
+</g>
+<g >
+<title>do_anonymous_page (41 samples, 0.10%)</title><rect x="73.0" y="237" width="1.6" height="15.0" fill="rgb(243,143,0)" rx="2" ry="2" />
+<text  x="75.96" y="247.5" ></text>
+</g>
+<g >
+<title>page_remove_rmap (3 samples, 0.01%)</title><rect x="1546.3" y="109" width="0.1" height="15.0" fill="rgb(231,131,0)" rx="2" ry="2" />
+<text  x="1549.33" y="119.5" ></text>
+</g>
+<g >
+<title>std::vector&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot, std::allocator&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot&gt; &gt;::vector (7 samples, 0.02%)</title><rect x="75.1" y="445" width="0.3" height="15.0" fill="rgb(88,200,200)" rx="2" ry="2" />
+<text  x="78.09" y="455.5" ></text>
+</g>
+<g >
+<title>charge_memcg (12 samples, 0.03%)</title><rect x="76.6" y="253" width="0.4" height="15.0" fill="rgb(226,126,0)" rx="2" ry="2" />
+<text  x="79.56" y="263.5" ></text>
+</g>
+<g >
+<title>__folio_throttle_swaprate (3 samples, 0.01%)</title><rect x="12.6" y="493" width="0.1" height="15.0" fill="rgb(228,128,0)" rx="2" ry="2" />
+<text  x="15.57" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::next (13 samples, 0.03%)</title><rect x="46.9" y="573" width="0.5" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="49.86" y="583.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderPool::release (30 samples, 0.08%)</title><rect x="844.0" y="413" width="1.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="846.99" y="423.5" ></text>
+</g>
+<g >
+<title>std::chrono::_V2::steady_clock::now (3 samples, 0.01%)</title><rect x="78.4" y="493" width="0.1" height="15.0" fill="rgb(210,210,62)" rx="2" ry="2" />
+<text  x="81.42" y="503.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot* std::__uninitialized_default_n&lt;tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::Slot*, unsigned long&gt; (7 samples, 0.02%)</title><rect x="75.1" y="397" width="0.3" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="78.09" y="407.5" ></text>
+</g>
+<g >
+<title>tachyon::Status tachyon::apply&lt;(anonymous namespace)::CountingSink&gt; (1,256 samples, 3.15%)</title><rect x="1353.2" y="445" width="49.8" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1356.22" y="455.5" >tachy..</text>
+</g>
+<g >
+<title>exc_page_fault (598 samples, 1.50%)</title><rect x="11.5" y="573" width="23.6" height="15.0" fill="rgb(235,135,0)" rx="2" ry="2" />
+<text  x="14.47" y="583.5" >e..</text>
+</g>
+<g >
+<title>to_index (238 samples, 0.60%)</title><rect x="1403.0" y="445" width="9.4" height="15.0" fill="rgb(86,198,198)" rx="2" ry="2" />
+<text  x="1405.95" y="455.5" ></text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (21 samples, 0.05%)</title><rect x="45.8" y="557" width="0.9" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="48.83" y="567.5" ></text>
+</g>
+<g >
+<title>cfree@GLIBC_2.2.5 (54 samples, 0.14%)</title><rect x="1544.3" y="333" width="2.1" height="15.0" fill="rgb(229,92,92)" rx="2" ry="2" />
+<text  x="1547.31" y="343.5" ></text>
+</g>
+<g >
+<title>__libc_start_main@@GLIBC_2.34 (39,895 samples, 99.98%)</title><rect x="10.3" y="701" width="1579.7" height="15.0" fill="rgb(236,103,103)" rx="2" ry="2" />
+<text  x="13.32" y="711.5" >__libc_start_main@@GLIBC_2.34</text>
+</g>
+<g >
+<title>tachyon::OrderIdMap&lt;tachyon::FibonacciHash&gt;::home (131 samples, 0.33%)</title><rect x="1438.1" y="429" width="5.2" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="1441.07" y="439.5" ></text>
+</g>
+<g >
+<title>release (2,020 samples, 5.06%)</title><rect x="1448.0" y="445" width="80.0" height="15.0" fill="rgb(99,209,209)" rx="2" ry="2" />
+<text  x="1451.01" y="455.5" >release</text>
+</g>
+<g >
+<title>mas_walk (3 samples, 0.01%)</title><rect x="35.0" y="525" width="0.1" height="15.0" fill="rgb(215,115,0)" rx="2" ry="2" />
+<text  x="37.98" y="535.5" ></text>
+</g>
+<g >
+<title>clear_page_erms (4 samples, 0.01%)</title><rect x="35.4" y="285" width="0.1" height="15.0" fill="rgb(217,117,0)" rx="2" ry="2" />
+<text  x="38.38" y="295.5" ></text>
+</g>
+<g >
+<title>__alloc_pages (522 samples, 1.31%)</title><rect x="14.1" y="461" width="20.7" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="17.12" y="471.5" ></text>
+</g>
+<g >
+<title>tachyon::flowgen::Rng::below (11 samples, 0.03%)</title><rect x="41.6" y="573" width="0.4" height="15.0" fill="rgb(83,195,195)" rx="2" ry="2" />
+<text  x="44.60" y="583.5" ></text>
+</g>
+<g >
+<title>__mem_cgroup_charge (25 samples, 0.06%)</title><rect x="73.0" y="221" width="1.0" height="15.0" fill="rgb(232,132,0)" rx="2" ry="2" />
+<text  x="76.04" y="231.5" ></text>
+</g>
+</g>
+</svg>
