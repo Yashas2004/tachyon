@@ -32,6 +32,15 @@
 //
 // Touched only on connect and disconnect, never per message, so the flags
 // are packed together without padding.
+//
+// Connection-number range: a server with several I/O shards gives each
+// shard's gateway its own disjoint range [first_number, first_number +
+// numbers) of the global numbers, so no two shards can ever hand out the
+// same number and the number alone tells which shard owns an order id.
+// Arrays stay indexed by the global number (the publisher's per-number
+// arrays are too), which keeps every lookup a plain index; flags outside
+// the range start false and are never taken. The default range is every
+// number, as with one shard.
 
 #include <atomic>
 #include <cstddef>
@@ -48,20 +57,33 @@ class SharedSessionState {
 public:
     // Throws std::invalid_argument for a bad size (setup only).
     SharedSessionState(std::size_t max_sessions, std::uint32_t connection_numbers)
+        : SharedSessionState(max_sessions, connection_numbers, 0, connection_numbers) {}
+
+    // Only the numbers in [first_number, first_number + numbers) are ever
+    // handed out. Throws std::invalid_argument for a bad size or range.
+    SharedSessionState(std::size_t max_sessions, std::uint32_t connection_numbers,
+                       std::uint32_t first_number, std::uint32_t numbers)
         : max_sessions_(checked_sessions(max_sessions)),
           connection_numbers_(checked_numbers(connection_numbers)),
+          first_number_(first_number),
+          numbers_(checked_range(connection_numbers, first_number, numbers)),
           slot_released_(std::make_unique<std::atomic<bool>[]>(max_sessions)),
           number_available_(std::make_unique<std::atomic<bool>[]>(connection_numbers)) {
         for (std::size_t i = 0; i < max_sessions_; ++i) {
             slot_released_[i].store(true, std::memory_order_relaxed);
         }
         for (std::uint32_t n = 0; n < connection_numbers_; ++n) {
-            number_available_[n].store(true, std::memory_order_relaxed);
+            const bool mine = n >= first_number_ && n - first_number_ < numbers_;
+            number_available_[n].store(mine, std::memory_order_relaxed);
         }
     }
 
     [[nodiscard]] std::size_t max_sessions() const noexcept { return max_sessions_; }
+    // The size of the global number space (what per-number arrays hold).
     [[nodiscard]] std::uint32_t connection_numbers() const noexcept { return connection_numbers_; }
+    // This side's range within it.
+    [[nodiscard]] std::uint32_t first_number() const noexcept { return first_number_; }
+    [[nodiscard]] std::uint32_t numbers() const noexcept { return numbers_; }
 
     [[nodiscard]] std::atomic<bool>& slot_released(std::size_t slot) noexcept {
         return slot_released_[slot];
@@ -83,9 +105,19 @@ private:
         }
         return n;
     }
+    static std::uint32_t checked_range(std::uint32_t total, std::uint32_t first, std::uint32_t n) {
+        if (n == 0 || first >= total || n > total - first) {
+            throw std::invalid_argument(
+                "SharedSessionState: the number range must be non-empty and within "
+                "connection_numbers");
+        }
+        return n;
+    }
 
     std::size_t max_sessions_;
     std::uint32_t connection_numbers_;
+    std::uint32_t first_number_;
+    std::uint32_t numbers_;
     std::unique_ptr<std::atomic<bool>[]> slot_released_;
     std::unique_ptr<std::atomic<bool>[]> number_available_;
 };

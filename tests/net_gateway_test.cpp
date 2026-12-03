@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 namespace tachyon::net::test {
@@ -47,8 +48,12 @@ struct RecordingHandler {
 
 class GatewayTest : public ::testing::Test {
 protected:
-    GatewayTest()
-        : shared_(4, 8),
+    GatewayTest() : GatewayTest(8, 0, 8) {}
+    // A gateway that hands out only [first_number, first_number + numbers)
+    // of `connection_numbers`, as one shard of a sharded server does.
+    GatewayTest(std::uint32_t connection_numbers, std::uint32_t first_number,
+                std::uint32_t numbers)
+        : shared_(4, connection_numbers, first_number, numbers),
           gateway_(GatewayConfig{}, shared_),
           io_(gateway_, handler_),
           pipeline_(config(), io_) {
@@ -134,6 +139,40 @@ TEST_F(GatewayTest, SessionsGetDistinctNumbersSoTheirIdsNeverCollide) {
     EXPECT_EQ(got[2].event.type, EventType::Accepted);
     EXPECT_EQ(got[3].event.type, EventType::Accepted) << "not DuplicateOrderId";
     EXPECT_NE(got[2].event.order_id, got[3].event.order_id);
+}
+
+class RangedGatewayTest : public GatewayTest {
+protected:
+    RangedGatewayTest() : GatewayTest(16, 8, 2) {}
+};
+
+TEST_F(RangedGatewayTest, HandsOutOnlyItsOwnRangeOfNumbers) {
+    // Numbers 8 and 9 only: two sessions get them, and a third is refused
+    // although 14 other numbers are free (they belong to other shards).
+    TestClient a(gateway_.port());
+    ASSERT_TRUE(a.logon());
+    ASSERT_TRUE(wait_until([&] { return handler_.size() >= 1; }));
+    TestClient b(gateway_.port());
+    ASSERT_TRUE(b.logon());
+    const std::vector<Outbound> got = wait_for(2);
+    EXPECT_EQ(decode_control(got[0]).number, 8U);
+    EXPECT_EQ(decode_control(got[1]).number, 9U);
+    TestClient c(gateway_.port());
+    ASSERT_TRUE(c.logon());
+    EXPECT_TRUE(c.wait_for_close());
+    EXPECT_EQ(handler_.size(), 2U);
+}
+
+TEST(SharedSessionStateTest, RangeMustBeNonEmptyAndInsideTheNumbers) {
+    EXPECT_THROW(SharedSessionState(4, 16, 8, 0), std::invalid_argument);
+    EXPECT_THROW(SharedSessionState(4, 16, 16, 1), std::invalid_argument);
+    EXPECT_THROW(SharedSessionState(4, 16, 8, 9), std::invalid_argument);
+    SharedSessionState shared(4, 16, 8, 8);
+    EXPECT_EQ(shared.first_number(), 8U);
+    EXPECT_EQ(shared.numbers(), 8U);
+    EXPECT_FALSE(shared.number_available(7).load());
+    EXPECT_TRUE(shared.number_available(8).load());
+    EXPECT_TRUE(shared.number_available(15).load());
 }
 
 TEST_F(GatewayTest, GatewayRejectsTooLargeIdsAndBadSides) {

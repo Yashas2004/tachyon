@@ -255,11 +255,13 @@ std::optional<std::uint32_t> TcpGateway::free_slot() noexcept {
 }
 
 std::optional<std::uint16_t> TcpGateway::take_number() noexcept {
-    // Round-robin from where the last search stopped, so a closed number is
-    // reused as late as possible.
-    const std::uint32_t count = shared_.connection_numbers();
+    // Round-robin over this gateway's range from where the last search
+    // stopped, so a closed number is reused as late as possible.
+    // next_number_ is an offset into the range.
+    const std::uint32_t first = shared_.first_number();
+    const std::uint32_t count = shared_.numbers();
     for (std::uint32_t tried = 0; tried < count; ++tried) {
-        const std::uint32_t number = next_number_;
+        const std::uint32_t number = first + next_number_;
         next_number_ = (next_number_ + 1) % count;
         std::atomic<bool>& available = shared_.number_available(number);
         if (available.load(std::memory_order_acquire)) {

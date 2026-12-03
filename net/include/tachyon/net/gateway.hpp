@@ -207,7 +207,7 @@ private:
     std::size_t cursor_ = 0;  // round-robin position in ready_
     std::vector<std::uint32_t> writable_;  // slots that reported EPOLLOUT
     std::size_t writable_count_ = 0;
-    std::uint32_t next_number_ = 0;
+    std::uint32_t next_number_ = 0;  // offset into shared_'s number range
 
     // Backpressure: an upper bound on the ring depth, from the last probe
     // reading plus the commands pushed since (the book can only lower it).
