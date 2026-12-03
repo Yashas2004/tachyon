@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -31,6 +32,106 @@ static_assert(CommandSource<VectorSource>);
 static_assert(MessageHandler<CollectingHandler>);
 
 constexpr BookConfig kBook{100, 200, 64};
+
+// ---- RingSink, single-threaded ----
+
+// Pops everything currently visible in the ring.
+template <typename Ring>
+std::vector<Outbound> drain(Ring& ring) {
+    std::vector<Outbound> out;
+    Outbound message;
+    while (ring.try_pop(message)) {
+        out.push_back(message);
+    }
+    return out;
+}
+
+TEST(RingSinkTest, StagesABatchUntilFlush) {
+    using Sink = RingSink<1024>;
+    auto ring = std::make_unique<Sink::Ring>();
+    Sink sink(*ring);
+    // Two commands, then a passthrough, all in one batch.
+    sink.begin_command(7, 0, CommandType::AddLimit);
+    sink.on_event(Event::accepted(1, Side::Buy, 150, 5));
+    sink.end_command();
+    sink.begin_command(8, 0, CommandType::AddMarket);
+    sink.on_event(Event::accepted(2, Side::Sell, 0, 5));
+    sink.on_event(Event::fill(2, 1, Side::Sell, 150, 5, OrderType::Market));
+    sink.end_command();
+    sink.passthrough(9, Command::passthrough(11, 12, 13));
+    EXPECT_TRUE(drain(*ring).empty()) << "nothing is published before flush()";
+
+    sink.flush();
+    const std::vector<Outbound> got = drain(*ring);
+    ASSERT_EQ(got.size(), 4U);
+    EXPECT_EQ(got[0].seq, 7U);
+    EXPECT_TRUE(got[0].last_of_command());
+    EXPECT_EQ(got[1].seq, 8U);
+    EXPECT_FALSE(got[1].last_of_command());
+    EXPECT_EQ(got[2].event.type, EventType::Fill);
+    EXPECT_TRUE(got[2].last_of_command());
+    EXPECT_TRUE(got[3].passthrough());
+    EXPECT_EQ(got[3].passthrough_a(), 11U);
+    EXPECT_EQ(sink.events(), 3U);  // the passthrough is not a book event
+    sink.flush();
+    EXPECT_TRUE(drain(*ring).empty()) << "an empty flush publishes nothing";
+}
+
+TEST(RingSinkTest, SpillKeepsTheNewestEventForItsFlag) {
+    // More events in one command than the stage holds: everything but the
+    // newest is committed early, and the newest is still the one flagged.
+    using Sink = RingSink<1024>;
+    auto ring = std::make_unique<Sink::Ring>();
+    Sink sink(*ring);
+    const std::size_t count = 2 * Sink::kStage + 3;
+    sink.begin_command(1, 0, CommandType::AddMarket);
+    for (std::size_t i = 0; i < count; ++i) {
+        sink.on_event(Event::accepted(i + 1, Side::Buy, 150, 1));
+    }
+    EXPECT_EQ(drain(*ring).size(), 2 * (Sink::kStage - 1)) << "two spills";
+    sink.end_command();
+    sink.end_of_stream(2);  // stages the marker and flushes
+    const std::vector<Outbound> rest = drain(*ring);
+    ASSERT_EQ(rest.size(), count - 2 * (Sink::kStage - 1) + 1);
+    for (std::size_t i = 0; i + 2 < rest.size(); ++i) {
+        EXPECT_FALSE(rest[i].last_of_command()) << i;
+    }
+    EXPECT_TRUE(rest[rest.size() - 2].last_of_command());
+    EXPECT_EQ(rest[rest.size() - 2].event.order_id, count);
+    EXPECT_TRUE(rest.back().end_of_stream());
+}
+
+TEST(RingSinkTest, BatchLargerThanTheRingGoesThroughInPieces) {
+    // A 4-slot ring and a 4-message stage: the commit has to wait for the
+    // consumer, here a second thread.
+    using Sink = RingSink<4>;
+    auto ring = std::make_unique<Sink::Ring>();
+    Sink sink(*ring);
+    std::vector<Outbound> got;
+    std::thread consumer([&] {
+        Outbound message;
+        while (got.empty() || !got.back().end_of_stream()) {
+            if (ring->try_pop(message)) {
+                got.push_back(message);
+            }
+        }
+    });
+    for (Seq seq = 0; seq < 100; ++seq) {
+        sink.begin_command(seq, 0, CommandType::AddLimit);
+        sink.on_event(Event::accepted(seq + 1, Side::Buy, 150, 1));
+        sink.end_command();
+        if (seq % 10 == 9) {
+            sink.flush();
+        }
+    }
+    sink.end_of_stream(100);
+    consumer.join();
+    ASSERT_EQ(got.size(), 101U);
+    for (Seq seq = 0; seq < 100; ++seq) {
+        EXPECT_EQ(got[seq].seq, seq);
+        EXPECT_TRUE(got[seq].last_of_command());
+    }
+}
 
 TEST(PipelineTest, CarriesACommandThroughAllThreeStages) {
     const std::vector<Command> commands = {

@@ -36,7 +36,7 @@
 //                                           with a counting sink (no event
 //                                           ring)
 //                             MatchAndCopy  one thread: matching through
-//                                           the same per-command staging,
+//                                           the same per-batch staging,
 //                                           building the same Outbound
 //                                           messages, copied into a local
 //                                           array the size of the event
@@ -470,8 +470,8 @@ public:
         message.command_type = type_;
         ++staged_;
     }
-    void end_command() noexcept {
-        stage_[staged_ - 1].flags = Outbound::kLastOfCommand;
+    void end_command() noexcept { stage_[staged_ - 1].flags = Outbound::kLastOfCommand; }
+    void flush() noexcept {
         copy(staged_);
         staged_ = 0;
     }
@@ -507,7 +507,11 @@ void BM_BookMatchAndCopy(benchmark::State& state) {
             (void)tachyon::apply(*book, command);
             sink->end_command();
             ++seq;
+            if (seq % kBatch == 0) {
+                sink->flush();  // as a saturated book flushes each full batch
+            }
         }
+        sink->flush();
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
         state.SetIterationTime(elapsed.count());
         events += sink->events();
@@ -531,7 +535,8 @@ void BM_BookMatchAndPush(benchmark::State& state) {
         auto ring = std::make_unique<EventRing>();
         auto sink = std::make_unique<EventSink>(*ring);
         auto book = std::make_unique<tachyon::OrderBook<EventSink>>(book_config(), *sink);
-        // The book side, exactly as run_book drives the sink.
+        // The book side, as the book stage drives the sink when saturated:
+        // a flush after every full batch of kBatch commands.
         const auto match = [&] {
             tachyon::Seq seq = 0;
             for (const Command& command : commands) {
@@ -539,6 +544,9 @@ void BM_BookMatchAndPush(benchmark::State& state) {
                 (void)tachyon::apply(*book, command);
                 sink->end_command();
                 ++seq;
+                if (seq % kBatch == 0) {
+                    sink->flush();
+                }
             }
             sink->end_of_stream(seq);
         };

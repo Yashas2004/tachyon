@@ -176,25 +176,32 @@ struct PipelineStats {
 // invalidated in other cores' caches on every event (see Pipeline's
 // "Stage-local state").
 //
-// One ring commit per command: a command's events are staged here and go to
-// the ring together at end_command(), with one SpscRing::try_push_batch, so
-// the ring's tail_ (and the line holding it, which the publisher polls)
-// moves once per command instead of once per event. Staging also marks the
-// command boundary: at end_command() the last staged event is known to be
-// the command's last and gets kLastOfCommand before it is published. That
-// costs no extra message per command.
+// One ring commit per batch of commands: events are staged here and go to
+// the ring together when the book stage calls flush(), after each batch it
+// pops from the command ring, with one SpscRing::try_push_batch. The ring's
+// tail_ (and the line holding it, which the publisher polls) then moves
+// once per batch instead of once per event. Every tail_ store is a cache
+// line the consumer has to pull across; committing once per command was
+// not enough, because commands average 1.16 events, so it removed few
+// stores (docs/optimizations.md).
 //
-// Latency: an event waits in the stage until its command has finished
-// matching, at most the rest of one command's matching (~100 ns). The
-// one-event lookahead this replaces already held every event but the last
-// that long, so only the first event of a multi-event command waits longer
-// than before.
+// Staging also marks command boundaries: at end_command() the last staged
+// event is known to be its command's last and gets kLastOfCommand before it
+// is published. That costs no extra message per command.
 //
-// A command with more events than the stage holds (an order sweeping many
-// levels) spills: everything but the newest staged event is committed early
-// and the newest stays, so it can still be flagged as the last if it is.
-// The consumer then sees that command in more than one commit, which is
-// correct (it only acts on kLastOfCommand) and rare.
+// Latency: an event waits in the stage until the rest of its batch has been
+// matched. The batch is whatever had queued in the command ring, so at low
+// load it is one command and nothing waits longer than its own matching;
+// only under load, when commands are already queuing, does a batch grow,
+// up to 64 commands (~1.3 us of matching at ~20 ns each). That is the same
+// trade the server's I/O thread makes when it flushes once per loop
+// iteration: batching appears exactly when there is a queue to amortize.
+//
+// A batch with more events than the stage holds (commands sweeping many
+// levels) spills: everything but the newest staged message is committed
+// early, and the newest stays, so it can still be flagged as its command's
+// last. The consumer then sees that command in more than one commit, which
+// is correct (it acts only on kLastOfCommand).
 template <std::size_t EventCapacity>
 class alignas(kCacheLineSize) RingSink {
 public:
@@ -233,8 +240,10 @@ public:
 
     // Forwards a Passthrough command as its own single message, in order.
     void passthrough(Seq seq, const Command& command) noexcept {
-        assert(staged_ == 0);
-        Outbound& message = stage_[0];
+        if (staged_ == kStage) {
+            spill();
+        }
+        Outbound& message = stage_[staged_];
         message.event = Event{};
         message.event.order_id = command.id;
         message.event.maker_id = std::bit_cast<std::uint64_t>(command.price);
@@ -243,36 +252,48 @@ public:
         message.seq = seq;
         message.flags = Outbound::kPassthrough | Outbound::kLastOfCommand;
         message.command_type = CommandType::Passthrough;
-        commit(1);  // not a book event, so not counted as one
+        ++staged_;  // not a book event, so not counted as one
     }
 
     // Every command produces at least one event (Accepted, Rejected,
-    // Cancelled or Reduced), so there is always a staged one here.
+    // Cancelled or Reduced), so there is always a staged one here: a spill
+    // keeps the newest message back for exactly this.
     void end_command() noexcept {
         assert(staged_ > 0);
         stage_[staged_ - 1].flags = Outbound::kLastOfCommand;
-        commit(staged_);
-        staged_ = 0;
     }
 
+    // Publishes everything staged. The book stage calls it after each batch
+    // of commands; the consumer sees nothing staged until then.
+    void flush() noexcept {
+        if (staged_ > 0) {
+            commit(staged_);
+            staged_ = 0;
+        }
+    }
+
+    // Stages the end marker after everything else and publishes it all.
     void end_of_stream(Seq seq) noexcept {
-        assert(staged_ == 0);
-        Outbound& end = stage_[0];
+        if (staged_ == kStage) {
+            spill();
+        }
+        Outbound& end = stage_[staged_];
         end = Outbound{};
         end.seq = seq;
         end.flags = Outbound::kEndOfStream;
         end.command_type = CommandType::Shutdown;
         // Not counted as an event, but committed the same way: it must not
         // overtake anything still queued, and it must not be dropped.
-        commit(1);
+        ++staged_;
+        flush();
     }
 
     [[nodiscard]] std::uint64_t events() const noexcept { return events_; }
     [[nodiscard]] std::uint64_t full_spins() const noexcept { return full_spins_; }
 
 private:
-    // The stage is full mid-command: commit all but the newest event and
-    // move that one to the front.
+    // The stage is full: commit all but the newest message and move that one
+    // to the front.
     void spill() noexcept {
         commit(staged_ - 1);
         stage_[0] = stage_[staged_ - 1];
@@ -287,10 +308,10 @@ private:
     // publisher is writing.
     void commit(std::size_t count) noexcept {
         if (count == 1) {
-            // Most commands produce one event (1.16 per command in the
-            // flowgen stream). try_push copies a fixed 48 bytes inline,
-            // where try_push_batch's variable-length copy is a libc call;
-            // it is still one tail_ store.
+            // A batch of one command with one event: the common case at
+            // low load. try_push copies a fixed 48 bytes inline, where
+            // try_push_batch's variable-length copy is a libc call; it is
+            // still one tail_ store.
             while (!ring_.try_push(stage_[0])) {
                 ++full_spins_;
                 cpu_relax();
@@ -529,6 +550,8 @@ private:
                 ++seq;  // wraps by design (see Seq)
                 ++applied;
             }
+            // One commit for the whole batch (see RingSink).
+            sink.flush();
         }
     }
 
