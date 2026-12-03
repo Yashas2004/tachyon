@@ -137,9 +137,9 @@ struct PipelineConfig {
     int publisher_cpu = -1;
     // Which commands the gateway timestamps (Command::ingress_ns), for the
     // handler to measure latency:
-    //   0  none. No clock reads at all, for pure throughput runs: at ~16 ns
-    //      per read, stamping every command would itself cap throughput and
-    //      inflate every number.
+    //   0  none. No clock reads at all, for pure throughput runs: at ~13 ns
+    //      per read (LatencyClock, clock.hpp), stamping every command would
+    //      itself cap throughput and inflate every number.
     //   N  every Nth command (N a power of two, so the check is a mask).
     //   1  every command.
     // The gateway never overwrites a stamp the source already set, so a
@@ -330,6 +330,9 @@ public:
     bool start() {
         assert(!started_);
         started_ = true;
+        // Calibrates the stamping clock (once per process) before any
+        // thread can stamp.
+        LatencyClock::init();
         threads_[0] =
             std::thread([this] { stage(config_.gateway_cpu, [this] { run_gateway(); }); });
         threads_[1] = std::thread([this] { stage(config_.book_cpu, [this] { run_book(); }); });
@@ -404,7 +407,7 @@ private:
                 // Stamped as the command enters, before the push: any time
                 // spent waiting for room in the ring counts as latency, which
                 // is what a client would see.
-                command.ingress_ns = now_ns();
+                command.ingress_ns = LatencyClock::now_ns();
             }
             ++count;
             while (!commands.try_push(command)) {

@@ -2,16 +2,19 @@
 
 // Clocks for latency stamping.
 //
-//   now_ns()            steady_clock (CLOCK_MONOTONIC through the vDSO)
-//   TscClock::now_ns()  the CPU's time-stamp counter, converted to ns with a
-//                       calibration taken against steady_clock at startup
+//   now_ns()                steady_clock (CLOCK_MONOTONIC through the vDSO)
+//   TscClock::now_ns()      the CPU's time-stamp counter (ordered read),
+//                           converted to ns with a calibration taken
+//                           against steady_clock at startup
+//   LatencyClock::now_ns()  what latency stamps use: TscClock when the TSC
+//                           is invariant, steady_clock otherwise
 //
 // Both read the same hardware counter on this machine (the kernel's
 // clocksource is the TSC); the difference is what surrounds the read. The
 // vDSO call also checks the clocksource and loops on a sequence counter in
-// case the kernel is updating its conversion parameters. TscClock is a bare
-// rdtsc plus a multiply and shift. bench/clock_bench.cpp measures both, and
-// docs/profiling.md records which one the stamping uses and why.
+// case the kernel is updating its conversion parameters. TscClock is an
+// ordered rdtsc plus a multiply and shift. Measured (bench/clock_bench.cpp,
+// docs/profiling.md): 12.5-12.9 ns per read against 14.3-16.0 ns.
 
 #include <chrono>
 #include <cstdint>
@@ -45,12 +48,14 @@ inline std::uint64_t now_ns() noexcept {
 // tests/tsc_clock_test.cpp checks cross-core consistency on this machine.
 //
 // Ordering: rdtsc is not a serializing instruction. The CPU may execute it
-// before earlier instructions have completed, or let later ones start
-// before it. For stamping a message that is handed to another core, that
-// skew is tens of cycles against a handoff of hundreds of ns, so the plain
-// rdtsc is used. Timing a short code region exactly would need fences
-// (lfence; rdtsc, or rdtscp; lfence); the clock benchmark measures what
-// they cost.
+// before earlier instructions have completed, including the load that
+// received a message from another core. Measured on this machine: a plain
+// rdtsc taken just after receiving another core's reading came out earlier
+// than it in 23-26% of round trips, by up to 53 ns, against handoffs of
+// ~300 ns, so cross-core latencies would read short. now_ns() therefore
+// uses ordered_ticks() (lfence; rdtsc): never early in the same test, and
+// still cheaper than steady_clock. ticks() stays available for timing
+// within one thread where a few cycles of skew do not matter.
 //
 // Conversion: ns = base_ns + ((ticks - base_ticks) * mult) >> 32, with a
 // 128-bit product so it cannot overflow. The origin is steady_clock's at
@@ -94,7 +99,9 @@ public:
         return base_ns_ + static_cast<std::uint64_t>((u128{delta} * mult_) >> 32);
     }
 
-    [[nodiscard]] static std::uint64_t now_ns() noexcept { return ticks_to_ns(ticks()); }
+    [[nodiscard]] static std::uint64_t now_ns() noexcept {
+        return ticks_to_ns(ordered_ticks());
+    }
 
 private:
     static inline std::uint64_t base_ticks_ = 0;
@@ -104,5 +111,33 @@ private:
 };
 
 #endif  // TACHYON_HAS_TSC
+
+// The clock for latency stamps: the calibrated, ordered TSC where it is
+// trustworthy (invariant), steady_clock elsewhere. Both count ns from the
+// same origin (TscClock is calibrated to steady_clock's), but stamps from
+// one process must all come from this clock, never mixed with now_ns().
+//
+// init() calibrates once per process (thread-safe; ~20 ms the first time).
+// Call it before starting threads that stamp: Pipeline::start() and the
+// load client do. now_ns() before init() falls back to steady_clock.
+class LatencyClock {
+public:
+    // True if stamps use the TSC.
+    static bool init();
+
+    [[nodiscard]] static std::uint64_t now_ns() noexcept {
+#if defined(TACHYON_HAS_TSC)
+        if (use_tsc_) {
+            return TscClock::now_ns();
+        }
+#endif
+        return tachyon::now_ns();
+    }
+
+    [[nodiscard]] static bool uses_tsc() noexcept { return use_tsc_; }
+
+private:
+    static inline bool use_tsc_ = false;
+};
 
 }  // namespace tachyon

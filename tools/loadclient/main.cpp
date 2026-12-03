@@ -230,14 +230,14 @@ public:
     }
 
     void run() {
-        const std::uint64_t t0 = now_ns();
+        const std::uint64_t t0 = LatencyClock::now_ns();
         std::uint64_t blocked_since = 0;
         std::uint64_t last_progress = t0;
         std::uint64_t acked_before = 0;
         std::size_t next = 0;
         bool any_queued = false;
         while (next < commands_.size() || any_queued || acked_ < new_orders_) {
-            const std::uint64_t now = now_ns();
+            const std::uint64_t now = LatencyClock::now_ns();
             send_due(t0, now, next);
             bool any_blocked = false;
             any_queued = false;
@@ -267,7 +267,7 @@ public:
                 break;
             }
         }
-        end_ns_ = now_ns();
+        end_ns_ = LatencyClock::now_ns();
         start_ns_ = t0;
         if (blocked_since != 0) {
             counters_.blocked_ns += end_ns_ - blocked_since;
@@ -334,10 +334,10 @@ public:
 private:
     // Reads until nothing has arrived for 50 ms.
     void drain() {
-        std::uint64_t quiet_since = now_ns();
+        std::uint64_t quiet_since = LatencyClock::now_ns();
         std::uint64_t reports = reports_;
         while (eof_count_ < connections_.size()) {
-            const std::uint64_t now = now_ns();
+            const std::uint64_t now = LatencyClock::now_ns();
             receive(now);
             if (reports_ != reports) {
                 reports = reports_;
@@ -595,6 +595,7 @@ int main(int argc, char** argv) {
     if (!options.warmup_set) {
         options.warmup = options.count / 10;
     }
+    LatencyClock::init();
     if (options.cpu >= 0 && !pin_current_thread(options.cpu)) {
         std::fprintf(stderr, "warning: could not pin to CPU %d\n", options.cpu);
     }

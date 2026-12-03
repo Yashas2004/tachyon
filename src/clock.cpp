@@ -1,5 +1,26 @@
 #include "tachyon/clock.hpp"
 
+#include <mutex>
+
+namespace tachyon {
+
+bool LatencyClock::init() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+#if defined(TACHYON_HAS_TSC)
+        if (TscClock::invariant()) {
+            if (!TscClock::calibrated()) {
+                TscClock::calibrate();
+            }
+            use_tsc_ = true;
+        }
+#endif
+    });
+    return use_tsc_;
+}
+
+}  // namespace tachyon
+
 #if defined(TACHYON_HAS_TSC)
 
 #include <cmath>

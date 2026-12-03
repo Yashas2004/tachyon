@@ -4,6 +4,7 @@
 // Results and discussion: docs/spsc-ring.md.
 
 #include "bench_support/latency_histogram.hpp"
+#include "tachyon/clock.hpp"
 #include "tachyon/cpu.hpp"
 #include "tachyon/events.hpp"
 #include "tachyon/spsc_ring.hpp"
@@ -165,8 +166,8 @@ void BM_Throughput(benchmark::State& state) {
 //
 // Each round trip goes into a log-linear histogram allocated before timing
 // (bench_support/latency_histogram.hpp: exact below 256 ns, <= 0.78% error
-// above, no range cap). The reported times include two steady_clock::now()
-// calls; clock_ns reports the cost of one.
+// above, no range cap). The reported times include two LatencyClock reads
+// (clock.hpp); clock_ns reports the cost of one.
 constexpr int kWarmupRoundTrips = 100'000;
 
 enum class Pairing : std::int64_t { DistinctCores = 0, SmtSiblings = 1 };
@@ -185,7 +186,7 @@ double clock_overhead_ns() {
     constexpr int kCalls = 1'000'000;
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < kCalls; ++i) {
-        benchmark::DoNotOptimize(std::chrono::steady_clock::now());
+        benchmark::DoNotOptimize(tachyon::LatencyClock::now_ns());
     }
     const auto elapsed = std::chrono::steady_clock::now() - start;
     return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()) /
@@ -239,11 +240,10 @@ void BM_PingPong(benchmark::State& state) {
     tachyon::bench::LatencyHistogram histogram;
     std::uint64_t count = 0;
     for (auto _ : state) {
-        const auto start = std::chrono::steady_clock::now();
+        const std::uint64_t start = tachyon::LatencyClock::now_ns();
         round_trip(count);
-        const auto end = std::chrono::steady_clock::now();
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
-        histogram.record(static_cast<std::uint64_t>(std::max<std::int64_t>(ns, 0)));
+        const std::uint64_t end = tachyon::LatencyClock::now_ns();
+        histogram.record(end > start ? end - start : 0);
         ++count;
     }
 
@@ -301,6 +301,7 @@ void register_all() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    tachyon::LatencyClock::init();
     g_distinct_cpus = tachyon::pick_cpus(2);
     g_sibling_cpus = tachyon::pick_sibling_cpus();
     register_all();

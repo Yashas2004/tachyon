@@ -55,6 +55,7 @@
 namespace {
 
 using tachyon::Command;
+using tachyon::LatencyClock;
 using tachyon::now_ns;
 using tachyon::Outbound;
 using tachyon::Pipeline;
@@ -130,10 +131,10 @@ struct PacedSource {
             return false;
         }
         if (next_index == 0) {
-            start_ns = now_ns();
+            start_ns = LatencyClock::now_ns();
         }
         const std::uint64_t scheduled = start_ns + next_index * period_ps / 1000;
-        while (now_ns() < scheduled) {
+        while (LatencyClock::now_ns() < scheduled) {
             tachyon::cpu_relax();
         }
         out = commands[next_index];
@@ -174,7 +175,7 @@ struct LatencyHandler {
         if (tachyon::seq_distance(first_seq, message.seq) < skip) {
             return;
         }
-        histogram.record(now_ns() - message.ingress_ns);
+        histogram.record(LatencyClock::now_ns() - message.ingress_ns);
     }
 };
 
@@ -369,6 +370,9 @@ void register_all() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Pipeline::start() also calls it; calibrating here keeps the ~20 ms
+    // out of the first benchmark's setup.
+    LatencyClock::init();
     g_cpus = tachyon::pick_cpus(3);
     (void)stream();  // generate before any benchmark runs
     register_all();
