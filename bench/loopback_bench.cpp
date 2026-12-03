@@ -280,6 +280,9 @@ void BM_PingPong(benchmark::State& state) {
 
 int main(int argc, char** argv) {
     LatencyClock::init();
+    // The calibration this run measured with, in the benchmark context:
+    // on the console header and in --benchmark_format=json output.
+    benchmark::AddCustomContext("latency_clock", LatencyClock::describe());
     g_cpus = tachyon::pick_cpus(2);
     benchmark::RegisterBenchmark("Send", BM_Send)
         ->ArgName("bytes")

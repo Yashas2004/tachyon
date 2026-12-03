@@ -302,6 +302,9 @@ void register_all() {
 
 int main(int argc, char** argv) {
     tachyon::LatencyClock::init();
+    // The calibration this run measured with, in the benchmark context:
+    // on the console header and in --benchmark_format=json output.
+    benchmark::AddCustomContext("latency_clock", tachyon::LatencyClock::describe());
     g_distinct_cpus = tachyon::pick_cpus(2);
     g_sibling_cpus = tachyon::pick_sibling_cpus();
     register_all();

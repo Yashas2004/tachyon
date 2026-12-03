@@ -3,7 +3,9 @@
 //   tachyon_server [--port P] [--any-address] [--sessions N] [--max-orders N]
 //                  [--shards N] [--pin | --cpus IO0,...,IO(N-1),BOOK]
 //
-// Prints "listening on port P" once it accepts connections, runs until
+// Prints the latency clock's calibration (clock.hpp, LatencyClock::
+// describe(): the TSC rate and how far steady_clock was being slewed),
+// then "listening on port P" once it accepts connections, runs until
 // SIGINT or SIGTERM, then drains, joins and prints its counters: totals
 // over every shard (the lines the profiling scripts parse), then one line
 // per shard.
@@ -14,6 +16,7 @@
 // shard. --pin picks N + 1 CPUs on distinct physical cores; --cpus names
 // them (each I/O thread's, then the book's). Unpinned by default.
 
+#include "tachyon/clock.hpp"
 #include "tachyon/cpu.hpp"
 #include "tachyon/net/server.hpp"
 
@@ -185,6 +188,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "warning: could not pin every thread\n");
         }
         server.go();
+        // start() calibrated the clock (Pipeline::start, LatencyClock::init).
+        std::printf("latency clock: %s\n", tachyon::LatencyClock::describe().c_str());
         std::printf("listening on port %u\n", static_cast<unsigned>(server.port()));
         std::fflush(stdout);
 

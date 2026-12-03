@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -140,6 +141,46 @@ TEST_F(TscClockTest, MeasuresDurationsInRawClockNanoseconds) {
                          static_cast<double>(end.raw_ns - start.raw_ns);
     EXPECT_NEAR(ratio, 1.0, 1e-4) << "brackets " << start.bracket_ns << ", " << end.bracket_ns
                                   << " ns";
+}
+
+// The recorded slew (the startup log line's number) against the test's own
+// measurement of steady_clock's rate over a span enclosing the calibration
+// window. The two agree to ~5e-7 (40 runs here). The span is longer than
+// the window by the /proc/cpuinfo read and the sampling, about 1 ms of 21,
+// and a tick change landing in that extra time could move them apart by
+// up to ~5% of its step: so a mismatch is retried, and two tick changes in
+// a row inside that millisecond are not plausible. On this host steady_clock
+// is slewed by 0.25-10%, so recording 1.0 or the inverse ratio fails every
+// attempt; on a host whose clock is not being slewed (|slew| < 1e-4) the
+// test cannot tell those bugs apart, and says so in its failure message.
+TEST_F(TscClockTest, RecordsSteadyClockRateOverTheCalibrationWindow) {
+    constexpr int kAttempts = 3;
+    constexpr double kTolerance = 1e-4;
+    std::string seen;
+    bool matched = false;
+    for (int attempt = 0; attempt < kAttempts && !matched; ++attempt) {
+        const ClockSample before = sample_clocks();
+        TscClock::calibrate();
+        const ClockSample after = sample_clocks();
+        const double measured = static_cast<double>(after.steady_ns - before.steady_ns) /
+                                static_cast<double>(after.raw_ns - before.raw_ns);
+        const double recorded = TscClock::steady_per_raw();
+        matched = std::abs(recorded - measured) < kTolerance;
+        seen += " recorded " + std::to_string(recorded) + " measured " + std::to_string(measured) + ";";
+    }
+    EXPECT_TRUE(matched) << "over " << kAttempts << " calibrations:" << seen;
+    EXPECT_GE(TscClock::window_ns(), 20'000'000U);
+    EXPECT_LT(TscClock::window_ns(), 1'000'000'000U);
+}
+
+TEST_F(TscClockTest, DescribesTheCalibrationOnOneCommaFreeLine) {
+    ASSERT_TRUE(LatencyClock::init());
+    const std::string line = LatencyClock::describe();
+    EXPECT_EQ(line.rfind("TSC ", 0), 0U) << line;
+    EXPECT_NE(line.find("ticks/ns"), std::string::npos) << line;
+    EXPECT_NE(line.find("CLOCK_MONOTONIC_RAW"), std::string::npos) << line;
+    EXPECT_EQ(line.find(','), std::string::npos) << line;
+    EXPECT_EQ(line.find('\n'), std::string::npos) << line;
 }
 
 TEST_F(TscClockTest, TracksSteadyClockWithinItsTickAdjustments) {

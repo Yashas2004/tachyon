@@ -32,6 +32,10 @@
 // 50 ms, so maker fills caused by other connections' last orders are
 // counted before it logs out.
 //
+// At startup it prints the latency clock's calibration to stderr
+// (LatencyClock::describe(): the TSC rate, and how far steady_clock was
+// being slewed over the window), so stdout stays one CSV line with --csv.
+//
 // --csv prints one line per run: connections, rate, commands, commands/s,
 // p50, p99, p99.9, max (us), ms blocked by EAGAIN, EAGAIN count, p99.99 (us),
 // then the loop diagnostics: main-loop iterations, send() calls, recv()
@@ -619,6 +623,7 @@ int main(int argc, char** argv) {
         options.warmup = options.count / 10;
     }
     LatencyClock::init();
+    std::fprintf(stderr, "latency clock: %s\n", LatencyClock::describe().c_str());
     if (options.cpu >= 0 && !pin_current_thread(options.cpu)) {
         std::fprintf(stderr, "warning: could not pin to CPU %d\n", options.cpu);
     }

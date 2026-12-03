@@ -19,6 +19,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <x86intrin.h>
@@ -84,6 +85,16 @@ public:
     [[nodiscard]] static bool calibrated() noexcept { return mult_ != 0; }
     [[nodiscard]] static double ticks_per_ns() noexcept { return ticks_per_ns_; }
 
+    // steady_clock's rate against CLOCK_MONOTONIC_RAW over the last
+    // calibration window, e.g. 0.966 when the time-sync daemon was slewing
+    // steady_clock 3.4% slow. Not used for conversion: recorded so that a
+    // run's log says how far steady_clock-timed numbers (and, before the
+    // Phase 8 fix, TSC latencies) were off while it ran, and so that runs
+    // can be compared knowing their slew (docs/optimizations.md, Phase 8).
+    [[nodiscard]] static double steady_per_raw() noexcept { return steady_per_raw_; }
+    // The calibration window as measured by CLOCK_MONOTONIC_RAW.
+    [[nodiscard]] static std::uint64_t window_ns() noexcept { return window_ns_; }
+
     [[nodiscard]] static std::uint64_t ticks() noexcept { return __rdtsc(); }
 
     // A reading that cannot be taken before earlier loads have completed:
@@ -114,6 +125,8 @@ private:
     static inline std::uint64_t base_ns_ = 0;
     static inline std::uint64_t mult_ = 0;  // ns per tick, as a 32.32 fixed-point number
     static inline double ticks_per_ns_ = 0.0;
+    static inline double steady_per_raw_ = 0.0;
+    static inline std::uint64_t window_ns_ = 0;
 };
 
 #endif  // TACHYON_HAS_TSC
@@ -141,6 +154,16 @@ public:
     }
 
     [[nodiscard]] static bool uses_tsc() noexcept { return use_tsc_; }
+
+    // The calibration, for a run's log, e.g.
+    //   TSC 2.611211 ticks/ns; steady_clock ran at 0.96533 x
+    //   CLOCK_MONOTONIC_RAW over the 20.0 ms calibration window
+    // or "steady_clock (no invariant TSC)". The server and load client print
+    // it after "latency clock: ", the benchmarks under the context key
+    // latency_clock. One line without commas, so a CSV consumer that counts
+    // fields skips it. Allocates: call it at startup, after init(), never on
+    // a hot path.
+    static std::string describe();
 
 private:
     static inline bool use_tsc_ = false;

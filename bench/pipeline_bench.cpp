@@ -684,6 +684,9 @@ int main(int argc, char** argv) {
     // Pipeline::start() also calls it; calibrating here keeps the ~20 ms
     // out of the first benchmark's setup.
     LatencyClock::init();
+    // The calibration this run measured with, in the benchmark context:
+    // on the console header and in --benchmark_format=json output.
+    benchmark::AddCustomContext("latency_clock", LatencyClock::describe());
     g_cpus = tachyon::pick_cpus(3);
     (void)stream();  // generate before any benchmark runs
     register_all();

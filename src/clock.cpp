@@ -1,5 +1,6 @@
 #include "tachyon/clock.hpp"
 
+#include <cstdio>
 #include <mutex>
 
 namespace tachyon {
@@ -17,6 +18,21 @@ bool LatencyClock::init() {
 #endif
     });
     return use_tsc_;
+}
+
+std::string LatencyClock::describe() {
+#if defined(TACHYON_HAS_TSC)
+    if (use_tsc_) {
+        char line[192];
+        std::snprintf(line, sizeof line,
+                      "TSC %.6f ticks/ns; steady_clock ran at %.5f x "
+                      "CLOCK_MONOTONIC_RAW over the %.1f ms calibration window",
+                      TscClock::ticks_per_ns(), TscClock::steady_per_raw(),
+                      static_cast<double>(TscClock::window_ns()) / 1e6);
+        return line;
+    }
+#endif
+    return "steady_clock (no invariant TSC)";
 }
 
 }  // namespace tachyon
@@ -106,7 +122,8 @@ void TscClock::calibrate(std::chrono::milliseconds window) {
     // steady_clock fallback count from the same zero. Qualified: inside
     // TscClock, an unqualified now_ns() would name TscClock::now_ns(),
     // which is not usable before calibration.
-    const Sample origin = sample([] { return tachyon::now_ns(); });
+    const auto steady = [] { return tachyon::now_ns(); };
+    const Sample origin = sample(steady);
     // The rate: against the raw clock, which nothing slews.
     const Sample start = sample(raw_now_ns);
     const std::uint64_t until = start.ns + static_cast<std::uint64_t>(
@@ -114,10 +131,19 @@ void TscClock::calibrate(std::chrono::milliseconds window) {
     while (raw_now_ns() < until) {
     }
     const Sample end = sample(raw_now_ns);
+    // steady_clock again, for the record only: its rate over the same span
+    // (both rates in ns per TSC tick, so the few microseconds between the
+    // origin and start samples cancel out) says how hard the time-sync
+    // daemon was slewing it during this window.
+    const Sample steady_end = sample(steady);
     const double ticks = static_cast<double>(end.ticks - start.ticks);
     const double ns = static_cast<double>(end.ns - start.ns);
     ticks_per_ns_ = ticks / ns;
     mult_ = static_cast<std::uint64_t>(std::llround(ns / ticks * 4294967296.0));
+    const double steady_ns_per_tick = static_cast<double>(steady_end.ns - origin.ns) /
+                                      static_cast<double>(steady_end.ticks - origin.ticks);
+    steady_per_raw_ = steady_ns_per_tick / (ns / ticks);
+    window_ns_ = end.ns - start.ns;
     base_ticks_ = origin.ticks;
     base_ns_ = origin.ns;
 }
