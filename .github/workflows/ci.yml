@@ -87,3 +87,14 @@ jobs:
           count=200000
           if [ "${{ matrix.preset }}" != release ]; then count=20000; fi
           tools/server_smoke.sh build/${{ matrix.preset }} "$count"
+
+  # Every relative link in README.md and docs/ must resolve, #anchors
+  # included. Offline and deterministic: external links are not fetched.
+  docs:
+    name: docs / links
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check links
+        run: python3 tools/check_links.py
