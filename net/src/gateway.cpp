@@ -1,7 +1,5 @@
 #include "tachyon/net/gateway.hpp"
 
-#include "tachyon/cpu.hpp"
-
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -116,19 +114,6 @@ TcpGateway::~TcpGateway() {
     if (listen_fd_ >= 0) {
         close(listen_fd_);
     }
-}
-
-bool TcpGateway::next(Command& out) noexcept {
-    while (!stop_.load(std::memory_order_relaxed)) {
-        if (try_next(out)) {
-            return true;
-        }
-        if (paused_ || ready_count_ == 0) {
-            // Nothing to read until the ring drains or a new edge arrives.
-            cpu_relax();
-        }
-    }
-    return false;
 }
 
 bool TcpGateway::try_next(Command& out) noexcept {

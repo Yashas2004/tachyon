@@ -6,8 +6,8 @@
 //
 // Each try_next() call returns at most one Command decoded from some
 // session's bytes: an order request, or a Passthrough carrying a session
-// control message (control.hpp). Nothing blocks. (next() wraps it in a
-// loop, for use as a pipeline's CommandSource.)
+// control message (control.hpp). Nothing blocks. Stopping is the I/O loop's
+// business: it simply stops calling try_next().
 //
 // Writing is the publisher's, but readiness comes from this epoll: every
 // session is registered once, at accept, for EPOLLIN and EPOLLOUT, edge-
@@ -53,7 +53,6 @@
 #include "tachyon/pipeline.hpp"
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -124,18 +123,13 @@ public:
     // The bound port (useful when the config asked for port 0).
     [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
 
-    // From any thread: next() returns false soon after, which ends the
-    // pipeline's command stream.
-    void request_stop() noexcept { stop_.store(true, std::memory_order_relaxed); }
-
-    // CommandSource.
+    // The command ring's depth, for backpressure.
     void attach(const BacklogProbe& probe) noexcept { probe_.emplace(probe); }
-    [[nodiscard]] bool next(Command& out) noexcept;
 
-    // One bounded step of next(), for a caller that has other work in its
-    // loop: polls epoll when due and takes at most one command from the
-    // ready sessions. True if it produced `out`; false if there was nothing
-    // to take right now (or reading is paused by backpressure). Never waits.
+    // One bounded step of reading, for a loop that has other work too:
+    // polls epoll when due and takes at most one command from the ready
+    // sessions. True if it produced `out`; false if there was nothing to
+    // take right now (or reading is paused by backpressure). Never waits.
     [[nodiscard]] bool try_next(Command& out) noexcept;
 
     // Polls epoll now (accepts, readiness), without reading: for a caller
@@ -204,7 +198,6 @@ private:
     int listen_fd_ = -1;
     int epoll_fd_ = -1;
     std::uint16_t port_ = 0;
-    std::atomic<bool> stop_{false};
     std::optional<BacklogProbe> probe_;
 
     std::vector<std::byte> buffers_;  // every slot's receive buffer, back to back
