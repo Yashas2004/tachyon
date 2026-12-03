@@ -4,8 +4,9 @@
 //
 //   now_ns()                steady_clock (CLOCK_MONOTONIC through the vDSO)
 //   TscClock::now_ns()      the CPU's time-stamp counter (ordered read),
-//                           converted to ns with a calibration taken
-//                           against steady_clock at startup
+//                           converted to ns at a rate calibrated against
+//                           CLOCK_MONOTONIC_RAW at startup, from an origin
+//                           taken from steady_clock
 //   LatencyClock::now_ns()  what latency stamps use: TscClock when the TSC
 //                           is invariant, steady_clock otherwise
 //
@@ -58,17 +59,22 @@ inline std::uint64_t now_ns() noexcept {
 // within one thread where a few cycles of skew do not matter.
 //
 // Conversion: ns = base_ns + ((ticks - base_ticks) * mult) >> 32, with a
-// 128-bit product so it cannot overflow. The origin is steady_clock's at
-// calibration, so right after calibrate() both clocks agree. They drift
-// apart by the calibration's rate error (about 1e-6, i.e. ~1 us per
-// second) plus NTP's slewing of steady_clock. So subtract TSC times only
-// from TSC times, never from steady_clock times.
+// 128-bit product so it cannot overflow. The rate (mult) is measured
+// against CLOCK_MONOTONIC_RAW, which the time-sync daemon never slews, so
+// a TSC duration is in unadjusted nanoseconds, to a few parts in 1e7.
+// steady_clock is slewed: on this WSL2 host by up to ~8% over a 20 ms
+// window, which a rate measured against it carried into every latency
+// (docs/optimizations.md, Phase 8). The origin is steady_clock's at
+// calibration, so right after calibrate() both clocks agree; they then
+// drift apart by however much steady_clock is slewed. So subtract TSC
+// times only from TSC times, never from steady_clock times.
 class TscClock {
 public:
     // True if /proc/cpuinfo reports constant_tsc and nonstop_tsc.
     static bool invariant() noexcept;
 
-    // Measures the TSC rate against steady_clock over about `window`.
+    // Measures the TSC rate against CLOCK_MONOTONIC_RAW over about
+    // `window`, and takes the origin from steady_clock.
     // Throws std::runtime_error if the TSC is not invariant. Call it before
     // starting any thread that reads the clock: the parameters are plain
     // globals, written here and only read afterwards, so thread creation
@@ -114,8 +120,8 @@ private:
 
 // The clock for latency stamps: the calibrated, ordered TSC where it is
 // trustworthy (invariant), steady_clock elsewhere. Both count ns from the
-// same origin (TscClock is calibrated to steady_clock's), but stamps from
-// one process must all come from this clock, never mixed with now_ns().
+// same origin (TscClock takes steady_clock's), but stamps from one process
+// must all come from this clock, never mixed with now_ns().
 //
 // init() calibrates once per process (thread-safe; ~20 ms the first time).
 // Call it before starting threads that stamp: Pipeline::start() and the

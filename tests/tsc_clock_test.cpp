@@ -63,8 +63,10 @@ TEST_F(TscClockTest, CalibratesToAPlausibleRate) {
 //   - the property latency measurement depends on, precisely: TscClock's
 //     rate against CLOCK_MONOTONIC_RAW is the same over two consecutive
 //     50 ms windows, within 0.01% (ten times tighter than before);
-//   - plausibility against steady_clock, which TscClock is calibrated
-//     against, with the bound the kernel guarantees rather than one tuned
+//   - that TscClock converts ticks at the raw clock's rate, which it is
+//     calibrated against (since Phase 8), within 0.01%;
+//   - plausibility against steady_clock, whose origin TscClock shares,
+//     with the bound the kernel guarantees rather than one tuned
 //     to this host: adjtimex accepts a tick within +-10% of nominal (plus
 //     +-500 ppm of frequency), so steady_clock may run anywhere from 0.9 to
 //     1.1 times its nominal rate, and its rate at calibration and its rate
@@ -124,6 +126,20 @@ TEST_F(TscClockTest, RunsAtAConstantRateAgainstTheRawClock) {
     EXPECT_NEAR(second / first, 1.0, 1e-4)
         << "rates " << first << " and " << second << "; brackets " << a.bracket_ns << ", "
         << b.bracket_ns << ", " << c.bracket_ns << " ns";
+}
+
+TEST_F(TscClockTest, MeasuresDurationsInRawClockNanoseconds) {
+    // Calibrated against steady_clock instead, this was off by however much
+    // the time-sync daemon was slewing steady_clock during the 20 ms
+    // calibration window: 0.3% to 8% on this host.
+    TscClock::calibrate();
+    const ClockSample start = sample_clocks();
+    spin_for_ns(50'000'000);
+    const ClockSample end = sample_clocks();
+    const double ratio = static_cast<double>(end.tsc_ns - start.tsc_ns) /
+                         static_cast<double>(end.raw_ns - start.raw_ns);
+    EXPECT_NEAR(ratio, 1.0, 1e-4) << "brackets " << start.bracket_ns << ", " << end.bracket_ns
+                                  << " ns";
 }
 
 TEST_F(TscClockTest, TracksSteadyClockWithinItsTickAdjustments) {

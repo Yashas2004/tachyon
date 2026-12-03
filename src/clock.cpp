@@ -23,6 +23,8 @@ bool LatencyClock::init() {
 
 #if defined(TACHYON_HAS_TSC)
 
+#include <time.h>
+
 #include <cmath>
 #include <fstream>
 #include <sstream>
@@ -33,21 +35,37 @@ namespace tachyon {
 
 namespace {
 
-// One (steady_clock, TSC) pair. The TSC is read on both sides of the
-// steady_clock read and the midpoint taken; the pair with the narrowest
-// window of a few attempts is kept, so a preemption between the reads
-// cannot skew the calibration.
+// CLOCK_MONOTONIC_RAW in nanoseconds: the kernel's clocksource (the TSC
+// here) scaled by its fixed boot-time rate, never slewed. steady_clock
+// (CLOCK_MONOTONIC) is slewed by the time-sync daemon through adjtimex:
+// measured on this WSL2 host, its tick moved between 9716 and 9967 (10000
+// nominal) within a second, so over a 20 ms window it ran up to ~8% slow
+// against the raw clock (docs/optimizations.md, Phase 8). A rate taken
+// against it carries that error into every TSC duration; one taken against
+// the raw clock is stable to a few parts in 1e7.
+std::uint64_t raw_now_ns() noexcept {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+    return static_cast<std::uint64_t>(t.tv_sec) * 1'000'000'000ULL +
+           static_cast<std::uint64_t>(t.tv_nsec);
+}
+
+// One (clock, TSC) pair. The TSC is read on both sides of the clock read
+// and the midpoint taken; the pair with the narrowest window of a few
+// attempts is kept, so a preemption between the reads cannot skew the
+// calibration.
 struct Sample {
     std::uint64_t ns = 0;
     std::uint64_t ticks = 0;
 };
 
-Sample sample() noexcept {
+template <typename Clock>
+Sample sample(Clock clock) noexcept {
     Sample best;
     std::uint64_t best_window = ~std::uint64_t{0};
     for (int i = 0; i < 16; ++i) {
         const std::uint64_t before = __rdtsc();
-        const std::uint64_t ns = tachyon::now_ns();
+        const std::uint64_t ns = clock();
         const std::uint64_t after = __rdtsc();
         if (after - before < best_window) {
             best_window = after - before;
@@ -84,20 +102,24 @@ void TscClock::calibrate(std::chrono::milliseconds window) {
         throw std::runtime_error(
             "TscClock: the TSC is not invariant (constant_tsc and nonstop_tsc required)");
     }
-    const Sample start = sample();
+    // The origin: a steady_clock reading, so TscClock and LatencyClock's
+    // steady_clock fallback count from the same zero. Qualified: inside
+    // TscClock, an unqualified now_ns() would name TscClock::now_ns(),
+    // which is not usable before calibration.
+    const Sample origin = sample([] { return tachyon::now_ns(); });
+    // The rate: against the raw clock, which nothing slews.
+    const Sample start = sample(raw_now_ns);
     const std::uint64_t until = start.ns + static_cast<std::uint64_t>(
                                                std::chrono::nanoseconds(window).count());
-    // Qualified: inside TscClock, an unqualified now_ns() would name
-    // TscClock::now_ns(), which is not usable before calibration.
-    while (tachyon::now_ns() < until) {
+    while (raw_now_ns() < until) {
     }
-    const Sample end = sample();
+    const Sample end = sample(raw_now_ns);
     const double ticks = static_cast<double>(end.ticks - start.ticks);
     const double ns = static_cast<double>(end.ns - start.ns);
     ticks_per_ns_ = ticks / ns;
     mult_ = static_cast<std::uint64_t>(std::llround(ns / ticks * 4294967296.0));
-    base_ticks_ = start.ticks;
-    base_ns_ = start.ns;
+    base_ticks_ = origin.ticks;
+    base_ns_ = origin.ns;
 }
 
 }  // namespace tachyon
