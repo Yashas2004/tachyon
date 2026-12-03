@@ -12,11 +12,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -312,6 +314,128 @@ TEST(PipelineEquivalence, CommandsWithMoreEventsThanTheStageSpill) {
     const RunResult tiny = run_pipeline<16, 16>(options, e);
     EXPECT_EQ(check(tiny, options, e), "");
     EXPECT_GT(tiny.stats.event_ring_full_spins, 0U);
+}
+
+// ---- The two-thread pipeline ----
+//
+// An I/O stage over memory that behaves like the network I/O loop: one
+// thread pushes the prepared commands and records every message; it drains
+// up to 256 events per iteration, and when the command ring is full it
+// holds the command and goes back to draining instead of waiting. With
+// tiny rings and commands that produce more events than the event ring
+// holds, both rings are full at once again and again: the I/O/book cycle
+// that would deadlock if the I/O side waited (see DuplexPipeline).
+struct ReplayIo {
+    std::span<const Command> commands;
+    std::vector<Outbound> messages;  // reserved before the run
+    std::size_t stall_every = 0;
+    std::chrono::microseconds stall{0};
+    std::uint64_t held = 0;  // pushes that found the command ring full
+
+    template <typename CommandRing, typename EventRing>
+    void run(CommandRing& ring, EventRing& events) noexcept {
+        std::array<Outbound, 64> batch;
+        std::size_t next = 0;
+        bool shutdown_sent = false;
+        while (true) {
+            std::size_t drained = 0;
+            while (drained < 256) {
+                const std::size_t n = events.try_pop_batch(batch);
+                if (n == 0) {
+                    break;
+                }
+                for (std::size_t i = 0; i < n; ++i) {
+                    messages.push_back(batch[i]);
+                    if (stall_every != 0 && messages.size() % stall_every == 0) {
+                        std::this_thread::sleep_for(stall);
+                    }
+                    if (batch[i].end_of_stream()) {
+                        return;
+                    }
+                }
+                drained += n;
+            }
+            for (std::size_t k = 0; k < 64 && !shutdown_sent; ++k) {
+                const bool last = next == commands.size();
+                const Command command = last ? Command::shutdown() : commands[next];
+                if (!ring.try_push(command)) {
+                    ++held;  // full: hold it (next is unchanged) and drain
+                    break;
+                }
+                if (last) {
+                    shutdown_sent = true;
+                } else {
+                    ++next;
+                }
+            }
+        }
+    }
+};
+
+struct DuplexResult {
+    RunResult run;
+    std::uint64_t held = 0;
+};
+
+template <std::size_t CommandCapacity, std::size_t EventCapacity>
+DuplexResult run_duplex(const RunOptions& options, const Expected& e) {
+    ReplayIo io;
+    io.commands = e.commands;
+    io.messages.reserve(e.events.size() + 1);
+    io.stall_every = options.stall_every;
+    io.stall = options.stall;
+    DuplexConfig config;
+    config.book = BookConfig{kMinPrice, kMaxPrice, kMaxOrders};
+    config.first_seq = options.first_seq;
+    if (options.pinned) {
+        const std::vector<int> cpus = pick_cpus(2);
+        if (cpus.size() == 2) {
+            config.io_cpu = cpus[0];
+            config.book_cpu = cpus[1];
+        }
+    }
+    DuplexPipeline<ReplayIo, CommandCapacity, EventCapacity> pipeline(config, io);
+    EXPECT_TRUE(pipeline.start());
+    pipeline.go();
+    pipeline.join();
+    DuplexResult result{RunResult{pipeline.stats(), std::move(io.messages)}, io.held};
+    // check() compares this too; the I/O stage is what delivered them.
+    result.run.stats.messages_delivered = result.run.messages.size();
+    return result;
+}
+
+TEST(DuplexEquivalence, MatchesASingleThreadedBook) {
+    const RunOptions options;
+    EXPECT_EQ(check(run_duplex<4096, 16384>(options, expected()).run, options), "");
+}
+
+TEST(DuplexEquivalence, TinyRingsFillBothWaysWithoutDeadlock) {
+    // 16-slot rings and sweeps of 101 events per command: the book keeps
+    // finding the event ring full while the I/O stage finds the command
+    // ring full. Completing at all is the deadlock test; the counters
+    // prove both rings really were full.
+    const RunOptions options;
+    const Expected& sweeps = sweep_expected();
+    const DuplexResult sweep = run_duplex<16, 16>(options, sweeps);
+    EXPECT_EQ(check(sweep.run, options, sweeps), "");
+    EXPECT_GT(sweep.run.stats.event_ring_full_spins, 0U);
+    EXPECT_GT(sweep.held, 0U);
+
+    const DuplexResult mixed = run_duplex<16, 16>(options, expected());
+    EXPECT_EQ(check(mixed.run, options), "");
+    EXPECT_GT(mixed.held, 0U);
+}
+
+TEST(DuplexEquivalence, SlowConsumerStallsTheBookWithoutLoss) {
+    // The I/O stage sleeps 200 us every 4096 messages: the event ring
+    // fills, the book stalls, the command ring fills behind it.
+    RunOptions options;
+    options.stall_every = 4096;
+    options.stall = std::chrono::microseconds(200);
+    const DuplexResult result = run_duplex<64, 64>(options, expected());
+    EXPECT_EQ(check(result.run, options), "");
+    EXPECT_GT(result.run.stats.event_ring_full_spins, 0U);
+    EXPECT_GT(result.held, 0U);
 }
 
 TEST(PipelineEquivalence, SeqWrapsAroundUint32) {

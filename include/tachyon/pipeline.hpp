@@ -59,6 +59,8 @@ namespace tachyon {
 inline constexpr const char* kGatewayThreadName = "tachyon-gw";
 inline constexpr const char* kBookThreadName = "tachyon-book";
 inline constexpr const char* kPublisherThreadName = "tachyon-pub";
+// DuplexPipeline's I/O thread: the gateway and the publisher in one.
+inline constexpr const char* kIoThreadName = "tachyon-io";
 
 // Where commands come from. next() fills `out` and returns true, or returns
 // false once the stream is over (the gateway then sends Shutdown). A source
@@ -680,6 +682,130 @@ private:
     bool joined_ = false;
     // Each field written by one stage, read after join() (see PipelineStats).
     PipelineStats stats_;
+};
+
+// The I/O stage of a DuplexPipeline: one object that both produces the
+// commands and consumes the events. run(commands, events) is the whole I/O
+// thread: it pushes commands, then exactly one Shutdown, and drains the
+// event ring until the end-of-stream marker, then returns. It must never
+// wait on the command ring (see DuplexPipeline).
+template <typename Io, typename CommandRing, typename EventRing>
+concept DuplexStage = requires(Io& io, CommandRing& commands, EventRing& events) {
+    { io.run(commands, events) } noexcept;
+};
+
+struct DuplexConfig {
+    BookConfig book;
+    // Logical CPU for each thread, or -1 to leave it unpinned.
+    int io_cpu = -1;
+    int book_cpu = -1;
+    // Seq of the first command (see PipelineConfig::first_seq).
+    Seq first_seq = 0;
+};
+
+// Two threads: an I/O stage that is both ends of the book, and the book.
+//
+//   io --Command ring--> book --Outbound ring--> io
+//
+// For a networked server the I/O stage owns every socket: it reads and
+// decodes requests and writes reports on the same thread, so no two threads
+// ever touch one socket (docs/network.md has why that matters). The book
+// stage is Pipeline's, unchanged.
+//
+// Deadlock freedom. The two rings form a cycle: the I/O thread produces
+// into the command ring and consumes the event ring, and the book does the
+// reverse. Two threads joined by two bounded buffers in a cycle deadlock if
+// each waits for room in its output while the other does the same: the I/O
+// thread spinning on a full command ring while the book spins on a full
+// event ring. Neither would ever drain the other's output.
+//
+// The book's one wait is that spin (RingSink::commit), and it cannot go:
+// the alternative is dropping events. So the rule is on the I/O side: it
+// never waits for anything. When the command ring is full it holds the
+// command, keeps draining events, and retries later. Then, in the
+// waits-for graph, the book's only edge points at a thread with no outgoing
+// edge, so there is no cycle:
+//   - the book waits only while the event ring is full;
+//   - the I/O thread is never waiting, so within one bounded loop iteration
+//     it pops events and frees slots;
+//   - the book's commit completes, it pops more commands, and the held
+//     command fits.
+// tests/pipeline_stress_test.cpp drives this with 16-slot rings and
+// commands that each produce more events than the event ring holds.
+//
+// Stats: the book's fields of PipelineStats (commands, passthroughs,
+// events, event_ring_full_spins). The I/O stage counts its own side.
+template <typename Io, std::size_t CommandCapacity = 4096, std::size_t EventCapacity = 16384>
+class DuplexPipeline {
+public:
+    using Stage = BookStage<CommandCapacity, EventCapacity>;
+    using CommandRing = typename Stage::CommandRing;
+    using EventRing = typename Stage::EventRing;
+    using Book = typename Stage::Book;
+    static_assert(DuplexStage<Io, CommandRing, EventRing>,
+                  "Io needs: void run(CommandRing&, EventRing&) noexcept");
+
+    // Allocates the rings and the book. The I/O stage is used by reference
+    // from the I/O thread and must outlive join().
+    DuplexPipeline(const DuplexConfig& config, Io& io)
+        : config_(config), io_(io), stage_(config.book) {
+        if constexpr (AcceptsBacklogProbe<Io>) {
+            io_.attach(stage_.probe());
+        }
+    }
+
+    DuplexPipeline(const DuplexPipeline&) = delete;
+    DuplexPipeline& operator=(const DuplexPipeline&) = delete;
+    DuplexPipeline(DuplexPipeline&&) = delete;
+    DuplexPipeline& operator=(DuplexPipeline&&) = delete;
+
+    ~DuplexPipeline() {
+        if (started_ && !joined_) {
+            go();
+            join();
+        }
+    }
+
+    // As Pipeline::start(), with two threads.
+    bool start() {
+        assert(!started_);
+        started_ = true;
+        LatencyClock::init();
+        threads_[0] = std::thread([this] {
+            gate_.run(kIoThreadName, config_.io_cpu,
+                      [this] { io_.run(stage_.commands(), stage_.events()); });
+        });
+        threads_[1] = std::thread([this] {
+            gate_.run(kBookThreadName, config_.book_cpu,
+                      [this] { stage_.run(config_.first_seq, stats_); });
+        });
+        return gate_.wait_ready(2);
+    }
+
+    void go() noexcept { gate_.open(); }
+
+    // Waits for the I/O stage to send Shutdown and receive the end marker.
+    void join() {
+        for (std::thread& thread : threads_) {
+            thread.join();
+        }
+        joined_ = true;
+    }
+
+    // Valid after join().
+    [[nodiscard]] const PipelineStats& stats() const noexcept { return stats_; }
+    // Before go() or after join() only.
+    [[nodiscard]] const Book& book() const noexcept { return stage_.book(); }
+
+private:
+    DuplexConfig config_;
+    Io& io_;
+    Stage stage_;
+    std::array<std::thread, 2> threads_;
+    StageGate gate_;
+    bool started_ = false;
+    bool joined_ = false;
+    PipelineStats stats_;  // the book's fields, written by the book thread
 };
 
 }  // namespace tachyon
