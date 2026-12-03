@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +65,23 @@ struct Expected {
     std::vector<std::uint32_t> events_per_command;
 };
 
+// Runs `commands` through a single-threaded book and records what it
+// produced, per command.
+Expected replay(std::vector<Command> commands) {
+    Expected e;
+    e.events_per_command.reserve(commands.size());
+    RecordingSink sink;
+    TestBook book(BookConfig{kMinPrice, kMaxPrice, kMaxOrders}, sink);
+    for (const Command& command : commands) {
+        (void)apply(book, command);
+        e.events_per_command.push_back(static_cast<std::uint32_t>(sink.events.size()));
+        e.events.insert(e.events.end(), sink.events.begin(), sink.events.end());
+        sink.events.clear();
+    }
+    e.commands = std::move(commands);
+    return e;
+}
+
 // Built once and shared by every case: generating it runs the reference
 // book, which costs more than a pipeline run under the sanitizers.
 const Expected& expected() {
@@ -98,6 +116,30 @@ const Expected& expected() {
     return built;
 }
 
+// Commands with many events each: rounds of 100 one-lot sells resting over
+// 50 levels, then one market buy that sweeps all of them: 101 events
+// (accepted and 100 fills) in one command. That is more events than RingSink
+// stages (64) and more than a small event ring holds, so every command of
+// that kind spills and is committed in pieces. Sized like the main stream.
+const Expected& sweep_expected() {
+    static const Expected built = [] {
+        constexpr std::uint64_t kMakers = 100;
+        const std::size_t rounds = std::max<std::size_t>(command_count() / (kMakers + 1), 1);
+        std::vector<Command> commands;
+        commands.reserve(rounds * (kMakers + 1));
+        OrderId id = 1;
+        for (std::size_t round = 0; round < rounds; ++round) {
+            for (std::uint64_t i = 0; i < kMakers; ++i) {
+                commands.push_back(Command::add_limit(
+                    id++, Side::Sell, kMinPrice + static_cast<Price>(i % 50), 1));
+            }
+            commands.push_back(Command::add_market(id++, Side::Buy, kMakers));
+        }
+        return replay(std::move(commands));
+    }();
+    return built;
+}
+
 // Stores every message in storage reserved up front. Optionally sleeps
 // every `stall_every` messages, to back the pipeline up from the far end.
 struct RecordingHandler {
@@ -127,8 +169,7 @@ struct RunResult {
 };
 
 template <std::size_t CommandCapacity, std::size_t EventCapacity>
-RunResult run_pipeline(const RunOptions& options) {
-    const Expected& e = expected();
+RunResult run_pipeline(const RunOptions& options, const Expected& e = expected()) {
     VectorSource source{e.commands};
     RecordingHandler handler;
     handler.messages.reserve(e.events.size() + 1);
@@ -158,8 +199,8 @@ RunResult run_pipeline(const RunOptions& options) {
 // Checks a run against the single-threaded result. Returns "" on success;
 // otherwise a description of the first difference (one message, rather
 // than millions of failed expectations).
-std::string check(const RunResult& run, const RunOptions& options) {
-    const Expected& e = expected();
+std::string check(const RunResult& run, const RunOptions& options,
+                  const Expected& e = expected()) {
     const std::size_t want_messages = e.events.size() + 1;
     if (run.messages.size() != want_messages) {
         return "got " + std::to_string(run.messages.size()) + " messages, want " +
@@ -256,6 +297,21 @@ TEST(PipelineEquivalence, SlowPublisherStallsUpstreamWithoutLoss) {
     EXPECT_EQ(check(run, options), "");
     EXPECT_GT(run.stats.event_ring_full_spins, 0U);
     EXPECT_GT(run.stats.cmd_ring_full_spins, 0U);
+}
+
+TEST(PipelineEquivalence, CommandsWithMoreEventsThanTheStageSpill) {
+    // Every sweep produces 101 events (accepted, then 100 fills): more than
+    // RingSink stages, so each one spills and reaches the ring in more than
+    // one commit. With the default rings, and with an event ring smaller
+    // than one command's events, where the spill itself has to wait for the
+    // publisher.
+    const Expected& e = sweep_expected();
+    ASSERT_GT(e.events_per_command.back(), 100U) << "the sweep must fill every maker";
+    const RunOptions options;
+    EXPECT_EQ(check(run_pipeline<4096, 16384>(options, e), options, e), "");
+    const RunResult tiny = run_pipeline<16, 16>(options, e);
+    EXPECT_EQ(check(tiny, options, e), "");
+    EXPECT_GT(tiny.stats.event_ring_full_spins, 0U);
 }
 
 TEST(PipelineEquivalence, SeqWrapsAroundUint32) {

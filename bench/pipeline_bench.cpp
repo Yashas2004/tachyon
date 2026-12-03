@@ -36,7 +36,7 @@
 //                                           with a counting sink (no event
 //                                           ring)
 //                             MatchAndCopy  one thread: matching through
-//                                           the same one-event lookahead,
+//                                           the same per-command staging,
 //                                           building the same Outbound
 //                                           messages, copied into a local
 //                                           array the size of the event
@@ -448,6 +448,8 @@ void BM_BookPopAndMatch(benchmark::State& state) {
 // to subtract from BookStage/MatchAndPush.
 class LocalCopySink {
 public:
+    static constexpr std::size_t kStage = EventSink::kStage;
+
     void begin_command(tachyon::Seq seq, std::uint64_t ingress_ns,
                        tachyon::CommandType type) noexcept {
         seq_ = seq;
@@ -455,32 +457,37 @@ public:
         type_ = type;
     }
     void on_event(const tachyon::Event& event) noexcept {
-        if (has_pending_) {
-            copy(pending_);
+        if (staged_ == kStage) {
+            copy(staged_ - 1);
+            stage_[0] = stage_[staged_ - 1];
+            staged_ = 1;
         }
-        pending_.event = event;
-        pending_.ingress_ns = ingress_ns_;
-        pending_.seq = seq_;
-        pending_.flags = 0;
-        pending_.command_type = type_;
-        has_pending_ = true;
+        Outbound& message = stage_[staged_];
+        message.event = event;
+        message.ingress_ns = ingress_ns_;
+        message.seq = seq_;
+        message.flags = 0;
+        message.command_type = type_;
+        ++staged_;
     }
     void end_command() noexcept {
-        pending_.flags = Outbound::kLastOfCommand;
-        copy(pending_);
-        has_pending_ = false;
+        stage_[staged_ - 1].flags = Outbound::kLastOfCommand;
+        copy(staged_);
+        staged_ = 0;
     }
     [[nodiscard]] std::uint64_t events() const noexcept { return events_; }
 
 private:
-    void copy(const Outbound& message) noexcept {
-        slots_[events_ % slots_.size()] = message;
-        ++events_;
+    void copy(std::size_t count) noexcept {
+        for (std::size_t i = 0; i < count; ++i) {
+            slots_[events_ % slots_.size()] = stage_[i];
+            ++events_;
+        }
     }
 
     std::vector<Outbound> slots_ = std::vector<Outbound>(EventRing::capacity());
-    Outbound pending_{};
-    bool has_pending_ = false;
+    std::array<Outbound, kStage> stage_{};
+    std::size_t staged_ = 0;
     tachyon::Seq seq_ = 0;
     std::uint64_t ingress_ns_ = 0;
     tachyon::CommandType type_ = tachyon::CommandType::AddLimit;

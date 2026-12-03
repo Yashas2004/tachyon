@@ -176,16 +176,38 @@ struct PipelineStats {
 // invalidated in other cores' caches on every event (see Pipeline's
 // "Stage-local state").
 //
-// One-event lookahead: an event is held back until the next one arrives, so
-// that when the command finishes (end_command()), the held event is known to
-// be its last and goes out with kLastOfCommand set. That marks command
-// boundaries without sending an extra message per command, at the cost of
-// delaying each event until the next one exists, which is at most the rest
-// of one command's matching.
+// One ring commit per command: a command's events are staged here and go to
+// the ring together at end_command(), with one SpscRing::try_push_batch, so
+// the ring's tail_ (and the line holding it, which the publisher polls)
+// moves once per command instead of once per event. Staging also marks the
+// command boundary: at end_command() the last staged event is known to be
+// the command's last and gets kLastOfCommand before it is published. That
+// costs no extra message per command.
+//
+// Latency: an event waits in the stage until its command has finished
+// matching, at most the rest of one command's matching (~100 ns). The
+// one-event lookahead this replaces already held every event but the last
+// that long, so only the first event of a multi-event command waits longer
+// than before.
+//
+// A command with more events than the stage holds (an order sweeping many
+// levels) spills: everything but the newest staged event is committed early
+// and the newest stays, so it can still be flagged as the last if it is.
+// The consumer then sees that command in more than one commit, which is
+// correct (it only acts on kLastOfCommand) and rare.
 template <std::size_t EventCapacity>
 class alignas(kCacheLineSize) RingSink {
 public:
     using Ring = SpscRing<Outbound, EventCapacity>;
+
+    // Events staged per commit. 64 x 48 B = 3 KiB, in L1 next to the code
+    // that writes it; a command producing more spills (see above). Never
+    // more than the ring holds, so a full stage always fits in an empty ring
+    // and a spill can always make progress.
+    static constexpr std::size_t kStage = EventCapacity < 64 ? EventCapacity : 64;
+    // The spill keeps one event back and commits the rest, so it needs room
+    // for at least one more.
+    static_assert(EventCapacity >= 2, "RingSink needs an event ring of at least 2 slots");
 
     explicit RingSink(Ring& ring) noexcept : ring_(ring) {}
 
@@ -196,21 +218,24 @@ public:
     }
 
     void on_event(const Event& event) noexcept {
-        if (has_pending_) {
-            push(pending_);
+        if (staged_ == kStage) {
+            spill();
         }
-        pending_.event = event;
-        pending_.ingress_ns = ingress_ns_;
-        pending_.seq = seq_;
-        pending_.flags = 0;
-        pending_.command_type = type_;
-        has_pending_ = true;
+        Outbound& message = stage_[staged_];
+        message.event = event;
+        message.ingress_ns = ingress_ns_;
+        message.seq = seq_;
+        message.flags = 0;
+        message.command_type = type_;
+        ++staged_;
+        ++events_;
     }
 
     // Forwards a Passthrough command as its own single message, in order.
     void passthrough(Seq seq, const Command& command) noexcept {
-        assert(!has_pending_);
-        Outbound message;
+        assert(staged_ == 0);
+        Outbound& message = stage_[0];
+        message.event = Event{};
         message.event.order_id = command.id;
         message.event.maker_id = std::bit_cast<std::uint64_t>(command.price);
         message.event.qty = command.qty;
@@ -218,56 +243,69 @@ public:
         message.seq = seq;
         message.flags = Outbound::kPassthrough | Outbound::kLastOfCommand;
         message.command_type = CommandType::Passthrough;
-        push_raw(message);  // not a book event, so not counted as one
+        commit(1);  // not a book event, so not counted as one
     }
 
     // Every command produces at least one event (Accepted, Rejected,
-    // Cancelled or Reduced), so there is always a pending one here.
+    // Cancelled or Reduced), so there is always a staged one here.
     void end_command() noexcept {
-        assert(has_pending_);
-        pending_.flags = Outbound::kLastOfCommand;
-        push(pending_);
-        has_pending_ = false;
+        assert(staged_ > 0);
+        stage_[staged_ - 1].flags = Outbound::kLastOfCommand;
+        commit(staged_);
+        staged_ = 0;
     }
 
     void end_of_stream(Seq seq) noexcept {
-        assert(!has_pending_);
-        Outbound end;
+        assert(staged_ == 0);
+        Outbound& end = stage_[0];
+        end = Outbound{};
         end.seq = seq;
         end.flags = Outbound::kEndOfStream;
         end.command_type = CommandType::Shutdown;
-        // Not counted as an event, but pushed the same way: it must not
+        // Not counted as an event, but committed the same way: it must not
         // overtake anything still queued, and it must not be dropped.
-        push_raw(end);
+        commit(1);
     }
 
     [[nodiscard]] std::uint64_t events() const noexcept { return events_; }
     [[nodiscard]] std::uint64_t full_spins() const noexcept { return full_spins_; }
 
 private:
-    void push(const Outbound& message) noexcept {
-        push_raw(message);
-        ++events_;
+    // The stage is full mid-command: commit all but the newest event and
+    // move that one to the front.
+    void spill() noexcept {
+        commit(staged_ - 1);
+        stage_[0] = stage_[staged_ - 1];
+        staged_ = 1;
     }
 
-    void push_raw(const Outbound& message) noexcept {
-        // Full ring: wait for the publisher, never drop (see the header
-        // comment). cpu_relax() keeps the spin from flooding the core with
-        // loads of the ring's head line, which the publisher is writing.
-        while (!ring_.try_push(message)) {
-            ++full_spins_;
-            cpu_relax();
+    // Publishes stage_[0, count) in order. Usually one try_push_batch, so
+    // one tail_ store. If the ring has room for only part of it, the part
+    // goes now and the rest follows as room appears, never dropped (see the
+    // header comment). cpu_relax() keeps the spin on a full ring from
+    // flooding the core with loads of the ring's head line, which the
+    // publisher is writing.
+    void commit(std::size_t count) noexcept {
+        std::size_t done = 0;
+        while (done < count) {
+            const std::size_t pushed =
+                ring_.try_push_batch(std::span<const Outbound>(stage_.data() + done, count - done));
+            if (pushed == 0) {
+                ++full_spins_;
+                cpu_relax();
+            }
+            done += pushed;
         }
     }
 
     Ring& ring_;
-    Outbound pending_{};
-    bool has_pending_ = false;
+    std::size_t staged_ = 0;
     Seq seq_ = 0;
     std::uint64_t ingress_ns_ = 0;
     CommandType type_ = CommandType::AddLimit;
     std::uint64_t events_ = 0;
     std::uint64_t full_spins_ = 0;
+    std::array<Outbound, kStage> stage_{};
 };
 
 // Ring sizes, by default:
