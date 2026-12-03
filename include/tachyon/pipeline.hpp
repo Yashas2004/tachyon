@@ -286,6 +286,17 @@ private:
     // flooding the core with loads of the ring's head line, which the
     // publisher is writing.
     void commit(std::size_t count) noexcept {
+        if (count == 1) {
+            // Most commands produce one event (1.16 per command in the
+            // flowgen stream). try_push copies a fixed 48 bytes inline,
+            // where try_push_batch's variable-length copy is a libc call;
+            // it is still one tail_ store.
+            while (!ring_.try_push(stage_[0])) {
+                ++full_spins_;
+                cpu_relax();
+            }
+            return;
+        }
         std::size_t done = 0;
         while (done < count) {
             const std::size_t pushed =
