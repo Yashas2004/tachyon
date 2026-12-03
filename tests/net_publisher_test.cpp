@@ -8,6 +8,7 @@
 #include "tachyon/net/shared_state.hpp"
 #include "tachyon/pipeline.hpp"
 
+#include "net_shards.hpp"
 #include "net_test_client.hpp"
 
 #include <gtest/gtest.h>
@@ -21,32 +22,34 @@ namespace {
 
 constexpr std::size_t kMaxOrders = 64;
 
-class PublisherTest : public ::testing::Test {
+// One or two shards, each with its own publisher; a test's sessions land
+// wherever the kernel puts them, so with two shards a maker and its taker
+// may be on different shards (their fills then cross shards) or not.
+class PublisherTest : public ShardedServerTest {
 protected:
     PublisherTest()
-        : shared_(4, 8),
-          gateway_(GatewayConfig{}, shared_),
-          publisher_(publisher_config(), shared_),
-          io_(gateway_, publisher_),
-          pipeline_(pipeline_config(), io_) {
-        EXPECT_TRUE(pipeline_.start());
-        pipeline_.go();
+        : harness_(harness_config(shards()), [](SharedSessionState& shared) {
+              return ReportPublisher(publisher_config(), shared);
+          }) {
+        EXPECT_TRUE(harness_.start());
     }
-    ~PublisherTest() override {
-        io_.request_stop();
-        pipeline_.join();
-    }
+    ~PublisherTest() override { harness_.stop(); }
 
     static PublisherConfig publisher_config() {
         PublisherConfig c;
         c.max_orders = kMaxOrders;
         return c;
     }
-    static DuplexConfig pipeline_config() {
-        DuplexConfig c;
+    static HarnessConfig harness_config(std::size_t shards) {
+        HarnessConfig c;
+        c.shards = shards;
+        c.max_sessions = 4;
+        c.connection_numbers = 8;
         c.book = BookConfig{0, 1000, kMaxOrders};
         return c;
     }
+
+    [[nodiscard]] std::uint16_t port() const { return harness_.port(); }
 
     // Logs on and returns the connection number from the LogonAck.
     static std::uint16_t logon(TestClient& client) {
@@ -72,20 +75,19 @@ protected:
         return m;
     }
 
+    // Asks the shard that owns the number.
     bool available(std::uint16_t number) {
-        return shared_.number_available(number).load(std::memory_order_acquire);
+        return harness_.shard_of_number(number).shared.number_available(number).load(
+            std::memory_order_acquire);
     }
 
-    SharedSessionState shared_;
-    TcpGateway gateway_;
-    ReportPublisher publisher_;
-    IoLoop<ReportPublisher> io_;
-    DuplexPipeline<IoLoop<ReportPublisher>, 512, 4096> pipeline_;
+    ShardedHarness<ReportPublisher, 512, 4096> harness_;
 };
+INSTANTIATE_TEST_SUITE_P(Shards, PublisherTest, kShardCounts, shard_count_name);
 
-TEST_F(PublisherTest, FillReportsReachTakerAndMakerWithTheirOwnIds) {
-    TestClient maker(gateway_.port());
-    TestClient taker(gateway_.port());
+TEST_P(PublisherTest, FillReportsReachTakerAndMakerWithTheirOwnIds) {
+    TestClient maker(port());
+    TestClient taker(port());
     const std::uint16_t maker_number = logon(maker);
     const std::uint16_t taker_number = logon(taker);
     EXPECT_NE(maker_number, taker_number);
@@ -126,8 +128,8 @@ TEST_F(PublisherTest, FillReportsReachTakerAndMakerWithTheirOwnIds) {
     EXPECT_EQ(maker_fill.order_type, kOrderTypeLimit);
 }
 
-TEST_F(PublisherTest, CancelReduceAndMarketRemainderReports) {
-    TestClient client(gateway_.port());
+TEST_P(PublisherTest, CancelReduceAndMarketRemainderReports) {
+    TestClient client(port());
     logon(client);
     ASSERT_TRUE(client.send(limit(1, kSideBuy, 300, 10)));
     Reduce reduce;
@@ -164,8 +166,8 @@ TEST_F(PublisherTest, CancelReduceAndMarketRemainderReports) {
     }
 }
 
-TEST_F(PublisherTest, RejectsNameTheRequestThatFailed) {
-    TestClient client(gateway_.port());
+TEST_P(PublisherTest, RejectsNameTheRequestThatFailed) {
+    TestClient client(port());
     logon(client);
     ASSERT_TRUE(client.send(limit(1, kSideBuy, 5000, 10)));  // book is 0..1000
     NewMarket market;
@@ -206,12 +208,12 @@ TEST_F(PublisherTest, RejectsNameTheRequestThatFailed) {
 
 // Approval fix 1: a closed session's number stays unavailable while any of
 // its orders rest, and becomes available when the last one leaves the book.
-TEST_F(PublisherTest, ClosedNumberIsReleasedOnlyWhenItsLastOrderLeaves) {
-    TestClient survivor(gateway_.port());
+TEST_P(PublisherTest, ClosedNumberIsReleasedOnlyWhenItsLastOrderLeaves) {
+    TestClient survivor(port());
     logon(survivor);
     std::uint16_t number = 0;
     {
-        TestClient leaver(gateway_.port());
+        TestClient leaver(port());
         number = logon(leaver);
         ASSERT_TRUE(leaver.send(limit(1, kSideSell, 600, 5)));
         ASSERT_TRUE(leaver.send(limit(2, kSideSell, 601, 5)));
@@ -232,10 +234,10 @@ TEST_F(PublisherTest, ClosedNumberIsReleasedOnlyWhenItsLastOrderLeaves) {
     EXPECT_TRUE(wait_until([&] { return available(number); }));
 }
 
-TEST_F(PublisherTest, ClosedNumberIsReleasedWhenItsLastOrderIsCancelledOrNeverRested) {
+TEST_P(PublisherTest, ClosedNumberIsReleasedWhenItsLastOrderIsCancelledOrNeverRested) {
     std::uint16_t number = 0;
     {
-        TestClient client(gateway_.port());
+        TestClient client(port());
         number = logon(client);
         NewMarket market;  // never rests
         market.coid = 1;

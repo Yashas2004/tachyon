@@ -13,6 +13,7 @@
 #include "tachyon/net/shared_state.hpp"
 #include "tachyon/pipeline.hpp"
 
+#include "net_shards.hpp"
 #include "net_test_client.hpp"
 
 #include <gtest/gtest.h>
@@ -27,8 +28,12 @@
 namespace tachyon::net::test {
 namespace {
 
-TEST(NetFlowControl, ClientThatStopsReadingIsDisconnectedAndOthersCarryOn) {
+class NetFlowControl : public ShardedServerTest {};
+INSTANTIATE_TEST_SUITE_P(Shards, NetFlowControl, kShardCounts, shard_count_name);
+
+TEST_P(NetFlowControl, ClientThatStopsReadingIsDisconnectedAndOthersCarryOn) {
     ServerConfig config;
+    config.shards = shards();
     config.book = BookConfig{0, 1000, 64};
     config.max_sessions = 4;
     config.publisher.send_buffer_bytes = 16 * 1024;
@@ -81,13 +86,14 @@ TEST(NetFlowControl, ClientThatStopsReadingIsDisconnectedAndOthersCarryOn) {
     EXPECT_EQ(server.publisher_stats().slow_consumer_drops, 1U);
 }
 
-TEST(NetFlowControl, ReaderThatFallsBehindIsResumedByEpollout) {
+TEST_P(NetFlowControl, ReaderThatFallsBehindIsResumedByEpollout) {
     // A client writes a whole burst before reading anything, through a 4 KB
     // receive window: its reports back up, the server's send() hits EAGAIN,
     // and the session waits for EPOLLOUT instead of being retried. The send
     // buffer holds every report, so nothing is dropped: once the client
     // reads, each EPOLLOUT edge resumes the session until all have arrived.
     ServerConfig config;
+    config.shards = shards();
     config.book = BookConfig{0, 1000, 64};
     config.max_sessions = 2;
     config.publisher.send_buffer_bytes = std::size_t{8} << 20;
@@ -162,17 +168,13 @@ private:
     ReportPublisher publisher_;
 };
 
-TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
+TEST_P(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
     constexpr std::size_t kMaxOrders = 64;
-    SharedSessionState shared(4, 8);
-    GatewayConfig gateway_config;
-    gateway_config.high_water = 48;  // of a 64-slot command ring
-    gateway_config.low_water = 16;
-    TcpGateway gateway(gateway_config, shared);
-    PublisherConfig publisher_config;
-    publisher_config.max_orders = kMaxOrders;
-    publisher_config.send_buffer_bytes = std::size_t{1} << 20;
-    SlowPublisher publisher(publisher_config, shared);
+    HarnessConfig config;
+    config.shards = shards();
+    config.gateway.high_water = 48;  // of a 64-slot command ring
+    config.gateway.low_water = 16;
+    config.book = BookConfig{0, 1000, kMaxOrders};
     // The slow publisher now runs on the same thread as the reads, so the
     // command ring backs up only if an iteration reads more commands than
     // the loop drains events: with one event per Cancel and the default
@@ -180,16 +182,16 @@ TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
     // slower side and the ring never fills. Draining at most 16 events per
     // iteration against 64 reads makes the backlog structural, as a book
     // slower than the reads would.
-    IoLoopConfig io_config;
-    io_config.event_budget = 16;
-    IoLoop<SlowPublisher> io(gateway, publisher, io_config);
-    DuplexConfig pipeline_config;
-    pipeline_config.book = BookConfig{0, 1000, kMaxOrders};
-    DuplexPipeline<IoLoop<SlowPublisher>, 64, 64> pipeline(pipeline_config, io);
-    pipeline.start();
-    pipeline.go();
+    config.io.event_budget = 16;
+    PublisherConfig publisher_config;
+    publisher_config.max_orders = kMaxOrders;
+    publisher_config.send_buffer_bytes = std::size_t{1} << 20;
+    ShardedHarness<SlowPublisher, 64, 64> harness(config, [&](SharedSessionState& shared) {
+        return SlowPublisher(publisher_config, shared);
+    });
+    harness.start();
 
-    TestClient client(gateway.port());
+    TestClient client(harness.port());
     ASSERT_TRUE(try_logon(client).has_value());
 
     // A burst, encoded up front and written in one go from another thread
@@ -220,17 +222,22 @@ TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
         }
     }
     sender.join();
-    io.request_stop();
-    pipeline.join();
+    harness.stop();
 
     EXPECT_TRUE(sent.load());
     EXPECT_EQ(received, kBurst);
     EXPECT_EQ(in_order, kBurst);
-    EXPECT_GT(gateway.stats().pauses, 0U);
-    EXPECT_GT(gateway.stats().paused_ns, 0U);
+    GatewayStats gateway;
+    IoLoopStats io;
+    for (std::size_t s = 0; s < harness.shards(); ++s) {
+        gateway += harness.shard(s).gateway.stats();
+        io += harness.shard(s).io.stats();
+    }
+    EXPECT_GT(gateway.pauses, 0U);
+    EXPECT_GT(gateway.paused_ns, 0U);
     // The marks kept the gateway off a full ring: no command ever had to
     // be held for room.
-    EXPECT_EQ(io.stats().held, 0U);
+    EXPECT_EQ(io.held, 0U);
 }
 
 }  // namespace

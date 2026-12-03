@@ -9,6 +9,7 @@
 #include "tachyon/net/shared_state.hpp"
 #include "tachyon/pipeline.hpp"
 
+#include "net_shards.hpp"
 #include "net_test_client.hpp"
 
 #include <gtest/gtest.h>
@@ -26,13 +27,15 @@ namespace tachyon::net::test {
 namespace {
 
 // Records messages for the test thread to inspect (a mutex is fine in a
-// test). It never releases slots or numbers; the fixture closes the fds of
-// opened sessions after the run, standing in for the publisher.
-struct RecordingHandler {
+// test). With two shards both I/O threads record into the same log, in
+// the order they handle messages. It never releases slots or numbers; the
+// fixture closes the fds of opened sessions after the run, standing in for
+// the publisher.
+struct Recording {
     std::mutex mutex;
     std::vector<Outbound> messages;
 
-    void on_message(const Outbound& message) noexcept {
+    void add(const Outbound& message) {
         const std::lock_guard<std::mutex> lock(mutex);
         messages.push_back(message);
     }
@@ -46,39 +49,47 @@ struct RecordingHandler {
     }
 };
 
-class GatewayTest : public ::testing::Test {
-protected:
-    GatewayTest() : GatewayTest(8, 0, 8) {}
-    // A gateway that hands out only [first_number, first_number + numbers)
-    // of `connection_numbers`, as one shard of a sharded server does.
-    GatewayTest(std::uint32_t connection_numbers, std::uint32_t first_number,
-                std::uint32_t numbers)
-        : shared_(4, connection_numbers, first_number, numbers),
-          gateway_(GatewayConfig{}, shared_),
-          io_(gateway_, handler_),
-          pipeline_(config(), io_) {
-        EXPECT_TRUE(pipeline_.start());
-        pipeline_.go();
-    }
-    ~GatewayTest() override {
-        io_.request_stop();
-        pipeline_.join();
-        // Sessions handed to the "publisher": close their fds here.
-        for (const Outbound& message : handler_.snapshot()) {
-            if (message.passthrough()) {
-                const Control control = decode_control(message);
-                if (control.kind == ControlKind::SessionOpen) {
-                    close(control.fd);
-                }
+// Each shard's handler: forwards to the shared Recording.
+struct RecordingHandler {
+    Recording* recording = nullptr;
+    void on_message(const Outbound& message) noexcept { recording->add(message); }
+};
+
+// Closes the fds of sessions handed to the "publisher" (after the run).
+void close_opened_sessions(Recording& recording) {
+    for (const Outbound& message : recording.snapshot()) {
+        if (message.passthrough()) {
+            const Control control = decode_control(message);
+            if (control.kind == ControlKind::SessionOpen) {
+                close(control.fd);
             }
         }
     }
+}
 
-    static DuplexConfig config() {
-        DuplexConfig c;
+class GatewayTest : public ShardedServerTest {
+protected:
+    GatewayTest()
+        : harness_(harness_config(shards()), [this](SharedSessionState&) {
+              return RecordingHandler{&handler_};
+          }) {
+        EXPECT_TRUE(harness_.start());
+    }
+    ~GatewayTest() override {
+        harness_.stop();
+        close_opened_sessions(handler_);
+    }
+
+    static HarnessConfig harness_config(std::size_t shards) {
+        HarnessConfig c;
+        c.shards = shards;
+        c.max_sessions = 4;
+        c.connection_numbers = 8;
         c.book = BookConfig{0, 1000, 64};
         return c;
     }
+
+    [[nodiscard]] std::uint16_t port() const { return harness_.port(); }
 
     std::vector<Outbound> wait_for(std::size_t count) {
         EXPECT_TRUE(wait_until([&] { return handler_.size() >= count; }))
@@ -86,15 +97,13 @@ protected:
         return handler_.snapshot();
     }
 
-    SharedSessionState shared_;
-    TcpGateway gateway_;
-    RecordingHandler handler_;
-    IoLoop<RecordingHandler> io_;
-    DuplexPipeline<IoLoop<RecordingHandler>, 512, 4096> pipeline_;
+    Recording handler_;  // before the harness: its threads record into it
+    ShardedHarness<RecordingHandler, 512, 4096> harness_;
 };
+INSTANTIATE_TEST_SUITE_P(Shards, GatewayTest, kShardCounts, shard_count_name);
 
-TEST_F(GatewayTest, LogonThenOrdersBecomeCommandsWithScopedIds) {
-    TestClient client(gateway_.port());
+TEST_P(GatewayTest, LogonThenOrdersBecomeCommandsWithScopedIds) {
+    TestClient client(port());
     ASSERT_TRUE(client.connected());
     ASSERT_TRUE(client.logon());
     NewLimit limit;
@@ -118,12 +127,15 @@ TEST_F(GatewayTest, LogonThenOrdersBecomeCommandsWithScopedIds) {
     EXPECT_EQ(got[2].event, Event::cancelled(id, Side::Sell, 500, 10));
 }
 
-TEST_F(GatewayTest, SessionsGetDistinctNumbersSoTheirIdsNeverCollide) {
-    TestClient a(gateway_.port());
-    TestClient b(gateway_.port());
+TEST_P(GatewayTest, SessionsGetDistinctNumbersSoTheirIdsNeverCollide) {
+    TestClient a(port());
+    TestClient b(port());
     ASSERT_TRUE(a.logon());
     ASSERT_TRUE(wait_until([&] { return handler_.size() >= 1; }));
     ASSERT_TRUE(b.logon());
+    // With two shards, b's SessionOpen and a's order may be handled by
+    // different threads: wait for it so the log's order is fixed.
+    ASSERT_TRUE(wait_until([&] { return handler_.size() >= 2; }));
     NewLimit limit;
     limit.coid = 1;  // the same client id in both sessions
     limit.price = 100;
@@ -135,32 +147,69 @@ TEST_F(GatewayTest, SessionsGetDistinctNumbersSoTheirIdsNeverCollide) {
     const Control open_a = decode_control(got[0]);
     const Control open_b = decode_control(got[1]);
     EXPECT_NE(open_a.number, open_b.number);
-    EXPECT_NE(open_a.slot, open_b.slot);
+    // Slots are per gateway: two shards may both use slot 0.
+    if (&harness_.shard_of_number(open_a.number) == &harness_.shard_of_number(open_b.number)) {
+        EXPECT_NE(open_a.slot, open_b.slot);
+    }
     EXPECT_EQ(got[2].event.type, EventType::Accepted);
     EXPECT_EQ(got[3].event.type, EventType::Accepted) << "not DuplicateOrderId";
     EXPECT_NE(got[2].event.order_id, got[3].event.order_id);
 }
 
-class RangedGatewayTest : public GatewayTest {
+// One gateway handing out only [8, 10) of 16 connection numbers, as one
+// shard of a sharded server does.
+class RangedGatewayTest : public ::testing::Test {
 protected:
-    RangedGatewayTest() : GatewayTest(16, 8, 2) {}
+    RangedGatewayTest()
+        : shared_(4, 16, 8, 2),
+          gateway_(GatewayConfig{}, shared_),
+          io_(gateway_, handler_),
+          pipeline_(config(), io_) {
+        EXPECT_TRUE(pipeline_.start());
+        pipeline_.go();
+    }
+    ~RangedGatewayTest() override {
+        io_.request_stop();
+        pipeline_.join();
+        close_opened_sessions(recording_);
+    }
+
+    static DuplexConfig config() {
+        DuplexConfig c;
+        c.book = BookConfig{0, 1000, 64};
+        return c;
+    }
+    [[nodiscard]] std::uint16_t port() const { return gateway_.port(); }
+
+    std::vector<Outbound> wait_for(std::size_t count) {
+        EXPECT_TRUE(wait_until([&] { return recording_.size() >= count; }))
+            << "got " << recording_.size() << " of " << count;
+        return recording_.snapshot();
+    }
+
+    Recording recording_;
+    RecordingHandler handler_{&recording_};
+    SharedSessionState shared_;
+    TcpGateway gateway_;
+    IoLoop<RecordingHandler> io_;
+    DuplexPipeline<IoLoop<RecordingHandler>, 512, 4096> pipeline_;
 };
 
 TEST_F(RangedGatewayTest, HandsOutOnlyItsOwnRangeOfNumbers) {
     // Numbers 8 and 9 only: two sessions get them, and a third is refused
     // although 14 other numbers are free (they belong to other shards).
-    TestClient a(gateway_.port());
+    TestClient a(port());
     ASSERT_TRUE(a.logon());
-    ASSERT_TRUE(wait_until([&] { return handler_.size() >= 1; }));
-    TestClient b(gateway_.port());
+    ASSERT_TRUE(wait_until([&] { return recording_.size() >= 1; }));
+    TestClient b(port());
     ASSERT_TRUE(b.logon());
     const std::vector<Outbound> got = wait_for(2);
     EXPECT_EQ(decode_control(got[0]).number, 8U);
     EXPECT_EQ(decode_control(got[1]).number, 9U);
-    TestClient c(gateway_.port());
+    TestClient c(port());
     ASSERT_TRUE(c.logon());
     EXPECT_TRUE(c.wait_for_close());
-    EXPECT_EQ(handler_.size(), 2U);
+    EXPECT_EQ(recording_.size(), 2U);
 }
 
 TEST(SharedSessionStateTest, RangeMustBeNonEmptyAndInsideTheNumbers) {
@@ -175,8 +224,8 @@ TEST(SharedSessionStateTest, RangeMustBeNonEmptyAndInsideTheNumbers) {
     EXPECT_TRUE(shared.number_available(15).load());
 }
 
-TEST_F(GatewayTest, GatewayRejectsTooLargeIdsAndBadSides) {
-    TestClient client(gateway_.port());
+TEST_P(GatewayTest, GatewayRejectsTooLargeIdsAndBadSides) {
+    TestClient client(port());
     ASSERT_TRUE(client.logon());
     NewLimit too_large;
     too_large.coid = kMaxClientOrderId + 1;
@@ -198,21 +247,21 @@ TEST_F(GatewayTest, GatewayRejectsTooLargeIdsAndBadSides) {
     EXPECT_EQ(second.rejected_type, MsgType::NewMarket);
 }
 
-TEST_F(GatewayTest, GarbageBeforeLogonClosesQuietlyAndTheServerCarriesOn) {
-    TestClient bad(gateway_.port());
+TEST_P(GatewayTest, GarbageBeforeLogonClosesQuietlyAndTheServerCarriesOn) {
+    TestClient bad(port());
     const std::array<std::byte, 16> garbage = {std::byte{0xFF}, std::byte{0xFF}};
     ASSERT_TRUE(bad.send_bytes(garbage));
     EXPECT_TRUE(bad.wait_for_close());
     // Never logged on, so the publisher never hears of it.
-    TestClient good(gateway_.port());
+    TestClient good(port());
     ASSERT_TRUE(good.logon());
     const std::vector<Outbound> got = wait_for(1);
     EXPECT_EQ(decode_control(got[0]).kind, ControlKind::SessionOpen);
     EXPECT_EQ(handler_.size(), 1U);
 }
 
-TEST_F(GatewayTest, MalformedFrameAfterLogonClosesInBand) {
-    TestClient client(gateway_.port());
+TEST_P(GatewayTest, MalformedFrameAfterLogonClosesInBand) {
+    TestClient client(port());
     ASSERT_TRUE(client.logon());
     ASSERT_TRUE(wait_until([&] { return handler_.size() >= 1; }));
     Cancel cancel;
@@ -228,8 +277,8 @@ TEST_F(GatewayTest, MalformedFrameAfterLogonClosesInBand) {
     EXPECT_EQ(close.slot, decode_control(got[0]).slot);
 }
 
-TEST_F(GatewayTest, SequenceGapClosesTheSession) {
-    TestClient client(gateway_.port());
+TEST_P(GatewayTest, SequenceGapClosesTheSession) {
+    TestClient client(port());
     ASSERT_TRUE(client.logon());
     Cancel cancel;
     stamp_header(cancel, 3);  // expected 2
@@ -240,8 +289,8 @@ TEST_F(GatewayTest, SequenceGapClosesTheSession) {
     EXPECT_EQ(decode_control(got[1]).kind, ControlKind::SessionClose);
 }
 
-TEST_F(GatewayTest, PartialFramesAcrossWritesAreReassembled) {
-    TestClient client(gateway_.port());
+TEST_P(GatewayTest, PartialFramesAcrossWritesAreReassembled) {
+    TestClient client(port());
     ASSERT_TRUE(client.logon());
     ASSERT_TRUE(wait_until([&] { return handler_.size() >= 1; }));
     // Three orders sent one byte at a time.

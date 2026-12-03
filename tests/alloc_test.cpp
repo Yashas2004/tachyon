@@ -20,6 +20,8 @@
 #include "tachyon/pipeline.hpp"
 #include "tachyon/pipeline_messages.hpp"
 
+#include "net_shards.hpp"
+
 #include <gtest/gtest.h>
 
 #include <netinet/in.h>
@@ -492,8 +494,10 @@ struct ClientResult {
 // reads into a fixed buffer, interleaving the two with poll() so the
 // server's reports are drained while the requests go out (a client that
 // sent everything first would be dropped as a slow consumer).
+// `storage` is its receive buffer, allocated by the caller beforehand (one
+// per concurrent client).
 void run_raw_client(std::uint16_t port, std::span<const std::byte> requests,
-                    ClientResult& result) noexcept {
+                    std::span<std::byte> storage, ClientResult& result) noexcept {
     const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     const int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -508,7 +512,6 @@ void run_raw_client(std::uint16_t port, std::span<const std::byte> requests,
     }
     result.connected = true;
 
-    static std::array<std::byte, 1 << 16> storage;
     net::FrameAssembler assembler(storage, net::Direction::ServerToClient);
     std::size_t sent = 0;
     for (;;) {
@@ -565,9 +568,15 @@ void run_raw_client(std::uint16_t port, std::span<const std::byte> requests,
     close(fd);
 }
 
-TEST(AllocationTest, ServerAllocatesNothingForAWholeSession) {
+class ServerAllocation : public net::test::ShardedServerTest {};
+INSTANTIATE_TEST_SUITE_P(Shards, ServerAllocation, net::test::kShardCounts,
+                         net::test::shard_count_name);
+
+TEST_P(ServerAllocation, NothingAllocatedForWholeSessions) {
     // Everything allocated up front: the order flow, its encoding, the
-    // server, and the client thread (parked until the counter is armed).
+    // server, and the client threads (parked until the counter is armed).
+    // One session per shard, all at once; the kernel decides where each
+    // lands, so with two shards their fills may cross shards, or not.
     std::vector<Command> commands;
     commands.reserve(kServerOps);
     {
@@ -577,34 +586,44 @@ TEST(AllocationTest, ServerAllocatesNothingForAWholeSession) {
         }
     }
     const std::vector<std::byte> requests = session_bytes(commands);
+    const std::size_t sessions = shards();
 
     net::ServerConfig config;
-    const std::vector<int> cpus = pick_cpus(2);
-    if (cpus.size() == 2) {
-        config.io_cpus[0] = cpus[0];
-        config.book_cpu = cpus[1];
+    config.shards = shards();
+    const std::vector<int> cpus = pick_cpus(sessions + 1);
+    if (cpus.size() == sessions + 1) {
+        for (std::size_t s = 0; s < sessions; ++s) {
+            config.io_cpus[s] = cpus[s];
+        }
+        config.book_cpu = cpus[sessions];
     }
     net::Server server(config);
     ASSERT_TRUE(server.start());
     server.go();
 
     std::atomic<bool> client_go{false};
-    ClientResult result;
-    std::thread client([&] {
-        while (!client_go.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
-        run_raw_client(server.port(), requests, result);
-    });
+    std::vector<ClientResult> results(sessions);
+    std::vector<std::vector<std::byte>> buffers(sessions, std::vector<std::byte>(1 << 16));
+    std::vector<std::thread> clients;
+    for (std::size_t s = 0; s < sessions; ++s) {
+        clients.emplace_back([&, s] {
+            while (!client_go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            run_raw_client(server.port(), requests, buffers[s], results[s]);
+        });
+    }
 
-    // The window covers the session's whole life on the server: accept,
+    // The window covers each session's whole life on the server: accept,
     // Logon, the flow, Logout, and the publisher's close and release.
     std::uint64_t allocations = 0;
     {
         AllocationCounter counter;
         client_go.store(true, std::memory_order_release);
-        client.join();
-        // The client saw the close; give the publisher's close-out (fd,
+        for (std::thread& client : clients) {
+            client.join();
+        }
+        // The clients saw the close; give the publishers' close-out (fd,
         // slot, number release) time to finish inside the window too.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         allocations = counter.stop();
@@ -613,13 +632,15 @@ TEST(AllocationTest, ServerAllocatesNothingForAWholeSession) {
     server.join();
 
     EXPECT_EQ(allocations, 0U);
-    EXPECT_TRUE(result.connected);
-    EXPECT_FALSE(result.io_error);
-    EXPECT_FALSE(result.malformed);
-    EXPECT_TRUE(result.barrier_seen);
-    EXPECT_GT(result.fills, 10'000U) << "the stream must exercise matching";
-    EXPECT_EQ(server.gateway_stats().commands, kServerOps + 1);  // + the barrier
-    EXPECT_EQ(server.publisher_stats().sessions_closed, 1U);
+    for (const ClientResult& result : results) {
+        EXPECT_TRUE(result.connected);
+        EXPECT_FALSE(result.io_error);
+        EXPECT_FALSE(result.malformed);
+        EXPECT_TRUE(result.barrier_seen);
+        EXPECT_GT(result.fills, 10'000U) << "the stream must exercise matching";
+    }
+    EXPECT_EQ(server.gateway_stats().commands, sessions * (kServerOps + 1));  // + the barriers
+    EXPECT_EQ(server.publisher_stats().sessions_closed, sessions);
     EXPECT_EQ(server.publisher_stats().slow_consumer_drops, 0U);
 }
 

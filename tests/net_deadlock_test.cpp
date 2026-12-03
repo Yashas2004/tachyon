@@ -10,6 +10,7 @@
 
 #include "tachyon/net/server.hpp"
 
+#include "net_shards.hpp"
 #include "net_test_client.hpp"
 
 #include <gtest/gtest.h>
@@ -95,7 +96,10 @@ std::uint64_t read_fills(TestClient& client, std::uint64_t fills) {
     return seen;
 }
 
-TEST(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
+class NetDeadlock : public ShardedServerTest {};
+INSTANTIATE_TEST_SUITE_P(Shards, NetDeadlock, kShardCounts, shard_count_name);
+
+TEST_P(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
     // Inbound backpressure off (high-water mark above the ring's size), so
     // the I/O thread really meets a full command ring; aggressive orders
     // that each fill 40 makers, so one command's events are more than the
@@ -106,6 +110,7 @@ TEST(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
     constexpr std::uint64_t kSweeps = kMakers / kPerSweep;
 
     ServerConfig config;
+    config.shards = shards();
     config.book = BookConfig{0, 1000, 2048};
     config.max_sessions = 4;
     config.gateway.high_water = 1000;
@@ -151,7 +156,7 @@ TEST(NetDeadlock, FullRingsBothWaysWithManyFillsPerCommand) {
     EXPECT_EQ(server.publisher_stats().slow_consumer_drops, 0U);
 }
 
-TEST(NetDeadlock, ClientThatWritesEverythingBeforeReading) {
+TEST_P(NetDeadlock, ClientThatWritesEverythingBeforeReading) {
     // The classic TCP deadlock: a client writes a large burst before it
     // reads anything, so its reports pile up against a closed 4 KB window
     // while it is still writing. If the I/O thread waited for that client
@@ -162,6 +167,7 @@ TEST(NetDeadlock, ClientThatWritesEverythingBeforeReading) {
     constexpr std::uint64_t kBurst = 200'000;  // ~4.8 MB of reports
 
     ServerConfig config;
+    config.shards = shards();
     config.book = BookConfig{0, 1000, 64};
     config.max_sessions = 4;
     config.publisher.send_buffer_bytes = std::size_t{8} << 20;

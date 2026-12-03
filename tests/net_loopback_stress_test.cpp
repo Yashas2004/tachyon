@@ -12,6 +12,7 @@
 #include "tachyon/net/control.hpp"
 #include "tachyon/net/server.hpp"
 
+#include "net_shards.hpp"
 #include "net_test_client.hpp"
 #include "test_support.hpp"
 
@@ -45,8 +46,9 @@ std::size_t command_count() {
     return TACHYON_NET_TEST_COMMANDS;
 }
 
-ServerConfig server_config() {
+ServerConfig server_config(std::size_t shards) {
     ServerConfig config;
+    config.shards = shards;
     config.max_sessions = 16;
     // Readers under the sanitizers can fall well behind; a slow-consumer
     // drop is not what these tests are about.
@@ -152,9 +154,12 @@ private:
     std::uint32_t seq_ = 1;
 };
 
-TEST(NetLoopbackStress, SingleSessionReportsMatchASingleThreadedBook) {
+class NetLoopbackStress : public ShardedServerTest {};
+INSTANTIATE_TEST_SUITE_P(Shards, NetLoopbackStress, kShardCounts, shard_count_name);
+
+TEST_P(NetLoopbackStress, SingleSessionReportsMatchASingleThreadedBook) {
     const std::vector<Command> commands = flow(command_count(), 11);
-    Server server(server_config());
+    Server server(server_config(shards()));
     server.start();
     server.go();
 
@@ -170,7 +175,7 @@ TEST(NetLoopbackStress, SingleSessionReportsMatchASingleThreadedBook) {
     expected.add(ack);
     {
         tachyon::test::RecordingSink sink;
-        OrderBook<tachyon::test::RecordingSink> book(server_config().book, sink);
+        OrderBook<tachyon::test::RecordingSink> book(server_config(shards()).book, sink);
         for (Command command : commands) {
             command.id = internal_order_id(*number, command.id);
             (void)apply(book, command);
@@ -368,11 +373,11 @@ struct SessionView {
     }
 };
 
-TEST(NetLoopbackStress, ManySessionsKeepEveryInvariant) {
+TEST_P(NetLoopbackStress, ManySessionsKeepEveryInvariant) {
     // One flowgen stream, sharded by client order id: a cancel or reduce
     // always goes to the session that placed the order.
     const std::vector<Command> commands = flow(command_count(), 23);
-    Server server(server_config());
+    Server server(server_config(shards()));
     server.start();
     server.go();
 
@@ -414,7 +419,10 @@ TEST(NetLoopbackStress, ManySessionsKeepEveryInvariant) {
     // maker fill caused by another session's command can still be in
     // flight to it. Barrier 2 is sent after every barrier 1 was seen, so
     // after every phase-1 command was matched: once it is back, each
-    // session has seen every phase-1 report addressed to it.
+    // session has seen every phase-1 report addressed to it. (With two
+    // shards too: a maker fill from the other shard was pushed to this
+    // session's event ring when it was matched, before barrier 2, and
+    // each ring is delivered in order.)
     barrier(1);
     barrier(2);
     // Phase 2: cancel everything each session believes still rests. No
@@ -462,7 +470,8 @@ TEST(NetLoopbackStress, ManySessionsKeepEveryInvariant) {
         }
         taker_fills += view.taker_fills;
         maker_fills += view.maker_fills;
-        EXPECT_EQ(server.publisher().resting_orders(numbers[s]), 0U);
+        EXPECT_EQ(server.publisher(server.shard_of_number(numbers[s])).resting_orders(numbers[s]),
+                  0U);
     }
     // Exactly one terminal state per accepted order.
     EXPECT_GT(accepted, commands.size() / 2);

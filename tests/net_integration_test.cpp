@@ -3,6 +3,7 @@
 
 #include "tachyon/net/server.hpp"
 
+#include "net_shards.hpp"
 #include "net_test_client.hpp"
 
 #include <gtest/gtest.h>
@@ -25,8 +26,12 @@ NewLimit limit(std::uint64_t coid, std::uint8_t side, std::int64_t price, std::u
     return m;
 }
 
-TEST(NetIntegration, MalformedFrameDropsOnlyThatSession) {
+class NetIntegration : public ShardedServerTest {};
+INSTANTIATE_TEST_SUITE_P(Shards, NetIntegration, kShardCounts, shard_count_name);
+
+TEST_P(NetIntegration, MalformedFrameDropsOnlyThatSession) {
     ServerConfig config;
+    config.shards = shards();
     config.book = BookConfig{0, 1000, 64};
     config.max_sessions = 4;
     Server server(config);
@@ -85,8 +90,9 @@ void logout(std::unique_ptr<TestClient>& client) {
 // them quickly; a number whose closed session left an order resting must
 // not come round again until that order is gone, or the new session would
 // own (could cancel, and would be sent fills for) the old one's order.
-TEST(NetIntegration, NumberWithAnOrphanedOrderIsNotReusedUntilTheOrderIsGone) {
+TEST_P(NetIntegration, NumberWithAnOrphanedOrderIsNotReusedUntilTheOrderIsGone) {
     ServerConfig config;
+    config.shards = shards();  // two shards: numbers {0, 1} and {2, 3}
     config.book = BookConfig{0, 1000, 64};
     config.max_sessions = 8;  // more slots than numbers: refusals are about numbers
     config.connection_numbers = 4;
@@ -132,9 +138,12 @@ TEST(NetIntegration, NumberWithAnOrphanedOrderIsNotReusedUntilTheOrderIsGone) {
         logout(c);
     }
 
-    // ...and the number comes round again.
+    // ...and the number comes round again. With two shards a session lands
+    // on the orphan's shard only when the kernel's hash says so, about one
+    // try in two, and that shard alternates between its two numbers: 32
+    // tries make a miss vanishingly unlikely.
     bool reused = false;
-    for (int i = 0; i < 8 && !reused; ++i) {
+    for (int i = 0; i < 32 && !reused; ++i) {
         std::unique_ptr<TestClient> c;
         const std::optional<std::uint16_t> number = logon_retrying(port, c);
         ASSERT_TRUE(number.has_value());

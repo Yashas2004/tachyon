@@ -3,10 +3,12 @@
 
 #include "tachyon/net/server.hpp"
 
+#include "net_shards.hpp"
 #include "net_test_client.hpp"
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -14,15 +16,19 @@
 namespace tachyon::net::test {
 namespace {
 
-ServerConfig small_config() {
+ServerConfig small_config(std::size_t shards) {
     ServerConfig config;
     config.book = BookConfig{0, 1000, 64};
     config.max_sessions = 4;
+    config.shards = shards;
     return config;
 }
 
-TEST(ServerTest, ClientsTradeAndTheServerStopsCleanly) {
-    Server server(small_config());
+class ServerTest : public ShardedServerTest {};
+INSTANTIATE_TEST_SUITE_P(Shards, ServerTest, kShardCounts, shard_count_name);
+
+TEST_P(ServerTest, ClientsTradeAndTheServerStopsCleanly) {
+    Server server(small_config(shards()));
     ASSERT_NE(server.port(), 0);
     server.start();
     server.go();
@@ -80,8 +86,8 @@ TEST(ServerTest, ClientsTradeAndTheServerStopsCleanly) {
     EXPECT_GE(g.epoll_waits, 1U);
 }
 
-TEST(ServerTest, StopsWithSessionsStillOpen) {
-    Server server(small_config());
+TEST_P(ServerTest, StopsWithSessionsStillOpen) {
+    Server server(small_config(shards()));
     server.start();
     server.go();
     TestClient client(server.port());
@@ -94,10 +100,10 @@ TEST(ServerTest, StopsWithSessionsStillOpen) {
     EXPECT_EQ(server.publisher_stats().sessions_opened, 1U);
 }
 
-TEST(ServerTest, DestructorStopsARunningServer) {
+TEST_P(ServerTest, DestructorStopsARunningServer) {
     std::uint16_t port = 0;
     {
-        Server server(small_config());
+        Server server(small_config(shards()));
         port = server.port();
         server.start();
         server.go();
@@ -107,7 +113,7 @@ TEST(ServerTest, DestructorStopsARunningServer) {
     EXPECT_FALSE(client.connected());
 }
 
-TEST(ServerTest, ShardCountAndNumberSpaceAreChecked) {
+TEST(ServerConfigTest, ShardCountAndNumberSpaceAreChecked) {
     ServerConfig config;
     config.max_sessions = 2;
     config.book = BookConfig{0, 1000, 64};
@@ -125,7 +131,7 @@ TEST(ServerTest, ShardCountAndNumberSpaceAreChecked) {
     EXPECT_THROW(Server{config}, std::invalid_argument);
 }
 
-TEST(ServerTest, ShardsSplitTheNumbersAndShareOnePort) {
+TEST(ServerConfigTest, ShardsSplitTheNumbersAndShareOnePort) {
     ServerConfig config;
     config.max_sessions = 2;
     config.book = BookConfig{0, 1000, 64};
