@@ -119,25 +119,34 @@ TcpGateway::~TcpGateway() {
 
 bool TcpGateway::next(Command& out) noexcept {
     while (!stop_.load(std::memory_order_relaxed)) {
-        if (!backpressure_allows_reading()) {
-            // Paused: keep accepting and noting readiness, read nothing.
-            poll_events();
-            cpu_relax();
-            continue;
-        }
-        if (ready_count_ == 0 || since_poll_ >= config_.poll_every) {
-            poll_events();
-            since_poll_ = 0;
-        }
-        if (ready_count_ == 0) {
-            cpu_relax();
-            continue;
-        }
-        if (step(out)) {
-            ++since_poll_;
-            ++pushed_since_probe_;
+        if (try_next(out)) {
             return true;
         }
+        if (paused_ || ready_count_ == 0) {
+            // Nothing to read until the ring drains or a new edge arrives.
+            cpu_relax();
+        }
+    }
+    return false;
+}
+
+bool TcpGateway::try_next(Command& out) noexcept {
+    if (!backpressure_allows_reading()) {
+        // Paused: keep accepting and noting readiness, read nothing.
+        poll_events();
+        return false;
+    }
+    if (ready_count_ == 0 || since_poll_ >= config_.poll_every) {
+        poll_events();
+        since_poll_ = 0;
+    }
+    if (ready_count_ == 0) {
+        return false;
+    }
+    if (step(out)) {
+        ++since_poll_;
+        ++pushed_since_probe_;
+        return true;
     }
     return false;
 }

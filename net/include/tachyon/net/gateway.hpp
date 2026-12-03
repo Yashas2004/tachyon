@@ -119,6 +119,12 @@ public:
     void attach(const BacklogProbe& probe) noexcept { probe_.emplace(probe); }
     [[nodiscard]] bool next(Command& out) noexcept;
 
+    // One bounded step of next(), for a caller that has other work in its
+    // loop: polls epoll when due and takes at most one command from the
+    // ready sessions. True if it produced `out`; false if there was nothing
+    // to take right now (or reading is paused by backpressure). Never waits.
+    [[nodiscard]] bool try_next(Command& out) noexcept;
+
     [[nodiscard]] const GatewayStats& stats() const noexcept { return stats_; }
 
 private:
