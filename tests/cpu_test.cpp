@@ -2,10 +2,12 @@
 
 #include <gtest/gtest.h>
 
+#include <pthread.h>
 #include <sched.h>
 
 #include <algorithm>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -33,6 +35,32 @@ TEST(CpuTest, PinnedThreadRunsOnItsCpu) {
         EXPECT_TRUE(pinned) << "cpu " << cpu;
         EXPECT_EQ(seen, cpu);
     }
+}
+
+std::string current_thread_name() {
+    char name[16] = {};
+    pthread_getname_np(pthread_self(), name, sizeof(name));
+    return name;
+}
+
+TEST(CpuTest, NamesTheCallingThread) {
+    std::string seen;
+    std::thread worker([&] {
+        EXPECT_TRUE(name_current_thread("tachyon-test"));
+        seen = current_thread_name();
+    });
+    worker.join();
+    EXPECT_EQ(seen, "tachyon-test");
+}
+
+TEST(CpuTest, TruncatesLongThreadNames) {
+    std::string seen;
+    std::thread worker([&] {
+        EXPECT_TRUE(name_current_thread("a-name-longer-than-fifteen"));
+        seen = current_thread_name();
+    });
+    worker.join();
+    EXPECT_EQ(seen, "a-name-longer-t");
 }
 
 TEST(CpuTest, RejectsInvalidCpu) {

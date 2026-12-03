@@ -52,6 +52,20 @@ inline bool pin_current_thread(int cpu) noexcept {
     return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
 }
 
+// Names the calling thread, as shown by top -H, perf (--sort comm) and
+// /proc/<pid>/task/<tid>/comm, so per-thread profiles can tell the stages
+// apart. Linux allows 15 characters; longer names are truncated. Returns
+// false if the kernel refused. One prctl at thread start, never on a hot
+// path.
+inline bool name_current_thread(const char* name) noexcept {
+    constexpr std::size_t kMaxLength = 15;
+    char truncated[kMaxLength + 1] = {};
+    for (std::size_t i = 0; i < kMaxLength && name[i] != '\0'; ++i) {
+        truncated[i] = name[i];
+    }
+    return pthread_setname_np(pthread_self(), truncated) == 0;
+}
+
 // The CPUs the calling thread may run on, ascending. This is the calling
 // thread's own mask: once a thread has pinned itself, it sees only its CPU.
 // So choose CPUs (allowed_cpus, pick_cpus, pick_sibling_cpus) before pinning,

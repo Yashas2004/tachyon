@@ -54,6 +54,12 @@
 
 namespace tachyon {
 
+// Thread names of the three stages (cpu.hpp, name_current_thread), for
+// per-thread profiles: perf --sort comm, top -H.
+inline constexpr const char* kGatewayThreadName = "tachyon-gw";
+inline constexpr const char* kBookThreadName = "tachyon-book";
+inline constexpr const char* kPublisherThreadName = "tachyon-pub";
+
 // Where commands come from. next() fills `out` and returns true, or returns
 // false once the stream is over (the gateway then sends Shutdown). A source
 // may set out.ingress_ns itself (a paced load generator stamps the time it
@@ -333,11 +339,13 @@ public:
         // Calibrates the stamping clock (once per process) before any
         // thread can stamp.
         LatencyClock::init();
-        threads_[0] =
-            std::thread([this] { stage(config_.gateway_cpu, [this] { run_gateway(); }); });
-        threads_[1] = std::thread([this] { stage(config_.book_cpu, [this] { run_book(); }); });
-        threads_[2] =
-            std::thread([this] { stage(config_.publisher_cpu, [this] { run_publisher(); }); });
+        threads_[0] = std::thread(
+            [this] { stage(kGatewayThreadName, config_.gateway_cpu, [this] { run_gateway(); }); });
+        threads_[1] = std::thread(
+            [this] { stage(kBookThreadName, config_.book_cpu, [this] { run_book(); }); });
+        threads_[2] = std::thread([this] {
+            stage(kPublisherThreadName, config_.publisher_cpu, [this] { run_publisher(); });
+        });
         // acquire: pairs with each stage's release increment, so the pin
         // results they stored before it are visible below.
         while (ready_.load(std::memory_order_acquire) < 3) {
@@ -377,7 +385,9 @@ private:
     }
 
     template <typename Body>
-    void stage(int cpu, Body body) noexcept {
+    void stage(const char* name, int cpu, Body body) noexcept {
+        // A failed name only costs readability in a profile; ignored.
+        (void)name_current_thread(name);
         if (cpu >= 0 && !pin_current_thread(cpu)) {
             pin_failures_.fetch_add(1, std::memory_order_relaxed);
         }

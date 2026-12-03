@@ -5,12 +5,15 @@
 
 #include <gtest/gtest.h>
 
+#include <pthread.h>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -191,6 +194,40 @@ static_assert(HasBatchEnd<HookedHandler>);
 static_assert(HasIdle<HookedHandler>);
 static_assert(!AcceptsBacklogProbe<VectorSource>);
 static_assert(!HasBatchEnd<CollectingHandler>);
+
+std::string current_thread_name() {
+    char name[16] = {};
+    pthread_getname_np(pthread_self(), name, sizeof(name));
+    return name;
+}
+
+// Records the name of the thread each stage's callbacks run on.
+struct NamingSource {
+    VectorSource inner;
+    std::string thread_name;
+    bool next(Command& out) noexcept {
+        thread_name = current_thread_name();
+        return inner.next(out);
+    }
+};
+struct NamingHandler {
+    std::string thread_name;
+    void on_message(const Outbound&) noexcept { thread_name = current_thread_name(); }
+};
+
+TEST(PipelineTest, NamesItsThreads) {
+    const std::vector<Command> commands = {Command::add_limit(1, Side::Buy, 150, 1)};
+    NamingSource source{VectorSource{commands}, {}};
+    NamingHandler handler;
+    PipelineConfig config;
+    config.book = kBook;
+    Pipeline pipeline(config, source, handler);
+    ASSERT_TRUE(pipeline.start());
+    pipeline.go();
+    pipeline.join();
+    EXPECT_EQ(source.thread_name, kGatewayThreadName);
+    EXPECT_EQ(handler.thread_name, kPublisherThreadName);
+}
 
 TEST(PipelineTest, ProbeAndHandlerHooks) {
     // Enough orders that a slow handler backs the 16-slot command ring up.
