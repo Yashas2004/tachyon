@@ -54,6 +54,7 @@ TcpGateway::TcpGateway(const GatewayConfig& config, SharedSessionState& shared)
             std::span(buffers_).subspan(i * config_.recv_buffer_bytes, config_.recv_buffer_bytes));
     }
     ready_.assign(sessions, 0);
+    writable_.assign(sessions, 0);
 
     listen_fd_ = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listen_fd_ < 0) {
@@ -197,12 +198,22 @@ void TcpGateway::poll_events() noexcept {
         }
         const auto slot_index = static_cast<std::uint32_t>(event.data.u64);
         Slot& slot = slots_[slot_index];
-        if (slot.state == SlotState::AwaitLogon || slot.state == SlotState::Open) {
+        constexpr std::uint32_t kReadable = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR;
+        if ((event.events & kReadable) != 0 &&
+            (slot.state == SlotState::AwaitLogon || slot.state == SlotState::Open)) {
             // Readable, hung up or in error: in every case the next recv()
             // says which.
             slot.readable = true;
             mark_ready(slot_index);
             ++stats_.epoll_ready;
+        }
+        if ((event.events & EPOLLOUT) != 0 && !slot.in_writable &&
+            (slot.state == SlotState::Open || slot.state == SlotState::Releasing)) {
+            // The publisher writes only to sessions it opened.
+            slot.in_writable = true;
+            writable_[writable_count_] = slot_index;
+            ++writable_count_;
+            ++stats_.epoll_writable;
         }
     }
 }
@@ -222,7 +233,8 @@ void TcpGateway::accept_connections() noexcept {
         Slot& slot = slots_[*free];
         set_nodelay(fd);
         epoll_event event{};
-        event.events = EPOLLIN | EPOLLRDHUP | EPOLLET;
+        // EPOLLOUT too, once, for the publisher (see gateway.hpp).
+        event.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
         event.data.u64 = *free;
         if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event) != 0) {
             close(fd);
@@ -462,7 +474,6 @@ bool TcpGateway::close_session(std::uint32_t slot_index, std::uint64_t& reason_c
                                Command& out) noexcept {
     Slot& slot = slots_[slot_index];
     ++reason_counter;
-    (void)epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, slot.fd, nullptr);
     for (std::size_t i = 0; i < ready_count_; ++i) {
         if (ready_[i] == slot_index) {
             unmark_ready(i);
@@ -472,13 +483,16 @@ bool TcpGateway::close_session(std::uint32_t slot_index, std::uint64_t& reason_c
     slot.readable = false;
     if (slot.state == SlotState::AwaitLogon) {
         // The publisher never heard of it: the gateway still owns the fd.
+        // close() also removes it from epoll (it is never dup'd).
         close(slot.fd);
         slot.fd = -1;
         slot.state = SlotState::Free;
         return false;
     }
     // Open: the publisher owns the fd from here and closes it once it has
-    // processed this message, then releases the slot.
+    // processed this message, then releases the slot. It stays registered
+    // with epoll until then, so EPOLLOUT can still drain what the publisher
+    // has queued for it; its EPOLLIN is ignored from here on.
     slot.state = SlotState::Releasing;
     Control control;
     control.kind = ControlKind::SessionClose;

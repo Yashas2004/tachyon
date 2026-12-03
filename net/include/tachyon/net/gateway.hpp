@@ -9,6 +9,16 @@
 // control message (control.hpp). Nothing blocks. (next() wraps it in a
 // loop, for use as a pipeline's CommandSource.)
 //
+// Writing is the publisher's, but readiness comes from this epoll: every
+// session is registered once, at accept, for EPOLLIN and EPOLLOUT, edge-
+// triggered. poll_events() collects the slots that reported EPOLLOUT, and
+// the I/O loop hands them to the publisher (take_writable()), which retries
+// a session whose send() hit EAGAIN only then, never blindly. Registering
+// EPOLLOUT once costs no epoll_ctl per blocked episode; the price is that
+// an edge-triggered EPOLLOUT is also reported whenever the socket wakes for
+// another reason (data arriving), which the publisher ignores for sessions
+// with nothing unsent.
+//
 // Reading: edge-triggered epoll. An edge says "new bytes arrived" once, so
 // after one the gateway reads that socket until EAGAIN, or until it decides
 // to stop early (backpressure); a session that may still have unread bytes
@@ -85,6 +95,7 @@ struct GatewayStats {
     // Plain increments on the gateway thread, read after join.
     std::uint64_t epoll_waits = 0;      // epoll_wait calls
     std::uint64_t epoll_ready = 0;      // session readiness events returned
+    std::uint64_t epoll_writable = 0;   // ... of which EPOLLOUT, for an open session
     std::uint64_t recv_calls = 0;       // every recv() on a session
     std::uint64_t recv_empty = 0;       // ... that returned EAGAIN
     std::uint64_t recv_bytes = 0;
@@ -127,6 +138,22 @@ public:
     // to take right now (or reading is paused by backpressure). Never waits.
     [[nodiscard]] bool try_next(Command& out) noexcept;
 
+    // Polls epoll now (accepts, readiness), without reading: for a caller
+    // that is not reading but must still see EPOLLOUT edges.
+    void poll() noexcept { poll_events(); }
+
+    // Calls on_writable(slot) for every slot that reported EPOLLOUT since
+    // the last call, once each, and forgets them.
+    template <typename OnWritable>
+    void take_writable(OnWritable&& on_writable) noexcept {
+        for (std::size_t i = 0; i < writable_count_; ++i) {
+            const std::uint32_t slot_index = writable_[i];
+            slots_[slot_index].in_writable = false;
+            on_writable(slot_index);
+        }
+        writable_count_ = 0;
+    }
+
     [[nodiscard]] const GatewayStats& stats() const noexcept { return stats_; }
 
 private:
@@ -134,7 +161,9 @@ private:
         Free,        // unused
         AwaitLogon,  // connected; the gateway owns the fd
         Open,        // logged on; the publisher also writes to the fd
-        Releasing,   // SessionClose sent; free once the publisher releases it
+        Releasing,   // SessionClose sent; free once the publisher releases it.
+                     // Still registered with epoll (the publisher may need
+                     // EPOLLOUT to drain it); its EPOLLIN is ignored.
     };
 
     struct Slot {
@@ -147,6 +176,7 @@ private:
         std::uint32_t expected_seq = 1;
         bool readable = false;  // the socket may hold unread bytes
         bool in_ready = false;
+        bool in_writable = false;  // listed in writable_
     };
 
     bool backpressure_allows_reading() noexcept;
@@ -182,6 +212,8 @@ private:
     std::vector<std::uint32_t> ready_;  // slots with buffered or unread bytes
     std::size_t ready_count_ = 0;
     std::size_t cursor_ = 0;  // round-robin position in ready_
+    std::vector<std::uint32_t> writable_;  // slots that reported EPOLLOUT
+    std::size_t writable_count_ = 0;
     std::uint32_t next_number_ = 0;
 
     // Backpressure: an upper bound on the ring depth, from the last probe

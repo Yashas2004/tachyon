@@ -37,8 +37,8 @@ ReportPublisher::ReportPublisher(const PublisherConfig& config, SharedSessionSta
       shared_(shared),
       shadow_pool_(config.max_orders),
       shadow_ids_(config.max_orders) {
-    if (config_.send_buffer_bytes < kMaxMessageSize || config_.idle_flush_every == 0) {
-        throw std::invalid_argument("PublisherConfig: send buffer too small or bad idle period");
+    if (config_.send_buffer_bytes < kMaxMessageSize) {
+        throw std::invalid_argument("PublisherConfig: send buffer too small");
     }
     const std::size_t slots = shared_.max_sessions();
     buffers_.resize(slots * config_.send_buffer_bytes);
@@ -200,6 +200,7 @@ void ReportPublisher::open_session(const Control& control) noexcept {
     session.out_seq = 1;
     session.open = true;
     session.dead = false;
+    session.blocked = false;
     slot_of_number_[control.number] = static_cast<std::int32_t>(control.slot);
     number_closed_[control.number] = false;
     ++stats_.sessions_opened;
@@ -219,6 +220,7 @@ void ReportPublisher::close_session(const Control& control) noexcept {
     session.fd = -1;
     session.open = false;
     session.dead = false;
+    session.blocked = false;
     session.begin = 0;
     session.end = 0;
     slot_of_number_[control.number] = kNoSlot;
@@ -271,6 +273,14 @@ void ReportPublisher::emit(Session& session, M message) noexcept {
     (void)write_message(message, session.buffer.subspan(session.end));
     session.end += sizeof(M);
     ++stats_.reports;
+    if (!session.blocked) {
+        // A blocked session is flushed when EPOLLOUT says it has room, not
+        // at the next batch end, where send() would only hit EAGAIN again.
+        mark_dirty(session);
+    }
+}
+
+void ReportPublisher::mark_dirty(Session& session) noexcept {
     if (!session.dirty) {
         session.dirty = true;
         dirty_[dirty_count_] = static_cast<std::uint32_t>(&session - sessions_.data());
@@ -295,8 +305,12 @@ void ReportPublisher::flush(Session& session) noexcept {
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            // The socket buffer is full: keep the rest, and wait for the
+            // edge-triggered EPOLLOUT that the kernel raises once ACKs free
+            // room (the failed send() arms it), rather than retrying.
             ++stats_.would_block;
-            return;  // the socket buffer is full: keep the rest for later
+            session.blocked = true;
+            return;
         }
         ++stats_.send_errors;
         drop(session);  // the peer is gone; the gateway will see it too
@@ -308,6 +322,7 @@ void ReportPublisher::flush(Session& session) noexcept {
 
 void ReportPublisher::drop(Session& session) noexcept {
     session.dead = true;
+    session.blocked = false;
     session.begin = 0;
     session.end = 0;
     // Wakes the gateway's side: its next recv() returns 0, and it closes
@@ -320,26 +335,27 @@ void ReportPublisher::on_batch_end() noexcept {
     std::size_t i = 0;
     while (i < dirty_count_) {
         Session& session = sessions_[dirty_[i]];
-        if (session.open && !session.dead) {
+        if (session.open && !session.dead && !session.blocked) {
             flush(session);
         }
-        if (!session.open || session.dead || session.begin == session.end) {
-            session.dirty = false;
-            --dirty_count_;
-            dirty_[i] = dirty_[dirty_count_];  // swap-remove
-        } else {
-            ++i;  // still has bytes the kernel would not take
-        }
+        // Every session leaves the list: flushed, gone, or blocked until
+        // on_writable() puts it back.
+        session.dirty = false;
+        --dirty_count_;
+        dirty_[i] = dirty_[dirty_count_];  // swap-remove
     }
 }
 
-void ReportPublisher::on_idle() noexcept {
-    if (dirty_count_ == 0) {
+void ReportPublisher::on_writable(std::uint32_t slot) noexcept {
+    Session& session = sessions_[slot];
+    if (!session.open || session.dead || !session.blocked) {
+        // Not waiting for room: an EPOLLOUT edge raised by some other wakeup.
         return;
     }
-    ++idle_polls_;
-    if (idle_polls_ % config_.idle_flush_every == 0) {
-        on_batch_end();
+    session.blocked = false;
+    ++stats_.writable_wakeups;
+    if (session.begin < session.end) {
+        mark_dirty(session);
     }
 }
 

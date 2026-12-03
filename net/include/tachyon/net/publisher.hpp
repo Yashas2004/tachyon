@@ -1,17 +1,17 @@
 #pragma once
 
 // The execution report publisher: the write side of the server's I/O thread
-// (io_loop.hpp), a MessageHandler with HasBatchEnd and HasIdle
-// (pipeline.hpp). It owns the write side of every session.
+// (io_loop.hpp), a MessageHandler with HasBatchEnd (pipeline.hpp) and
+// on_writable(). It owns the write side of every session.
 //
 // For each book event it encodes the protocol's report(s) into the owning
 // session's pre-allocated send buffer (a fill produces two: one to the
 // taker's session and one to the maker's), and at the end of each popped
-// batch (each I/O loop iteration that drained events) it writes every
-// session with pending bytes, non-blocking: one send() per session per
-// batch rather than one per report. Bytes the kernel
-// would not take stay buffered and are retried, from on_idle() when no new
-// messages arrive.
+// batch (each I/O loop iteration) it writes every session with pending
+// bytes, non-blocking: one send() per session per batch rather than one per
+// report. Bytes the kernel would not take stay buffered, and the session is
+// not retried until epoll reports it writable again (on_writable(), from
+// the gateway's EPOLLOUT edges), rather than on every loop iteration.
 //
 // Slow consumers are disconnected. If a report does not fit in a session's
 // send buffer even after a flush, the client is reading too slowly; the
@@ -61,9 +61,6 @@ struct PublisherConfig {
     // The book's max_orders: the most orders that can rest at once, and so
     // the capacity of the resting-order shadow.
     std::size_t max_orders = 0;
-    // While a session has unsent bytes and nothing else happens, retry its
-    // send() once every this many idle polls rather than on every one.
-    std::uint32_t idle_flush_every = 64;
 };
 
 // Counted on the publisher thread; read them only after the pipeline joined.
@@ -72,7 +69,8 @@ struct PublisherStats {
     std::uint64_t dropped = 0;               // for a closed or dropped session
     std::uint64_t sends = 0;                 // send() calls
     std::uint64_t bytes_sent = 0;
-    std::uint64_t would_block = 0;           // send() wrote less than asked
+    std::uint64_t would_block = 0;           // send() hit EAGAIN: wait for EPOLLOUT
+    std::uint64_t writable_wakeups = 0;      // EPOLLOUT re-armed a blocked session
     std::uint64_t slow_consumer_drops = 0;   // send buffer full
     std::uint64_t send_errors = 0;           // peer gone
     std::uint64_t sessions_opened = 0;
@@ -94,7 +92,9 @@ public:
     // MessageHandler and its optional hooks.
     void on_message(const Outbound& message) noexcept;
     void on_batch_end() noexcept;
-    void on_idle() noexcept;
+    // The session in `slot` reported EPOLLOUT: if it was waiting for room,
+    // its buffered bytes go out at the next on_batch_end().
+    void on_writable(std::uint32_t slot) noexcept;
 
     [[nodiscard]] const PublisherStats& stats() const noexcept { return stats_; }
     // Orders resting under a connection number (for tests, after join).
@@ -113,6 +113,8 @@ private:
         bool open = false;
         bool dead = false;   // dropped (slow or gone): reports are discarded
         bool dirty = false;  // on the dirty list
+        // The last send() hit EAGAIN: off the dirty list until EPOLLOUT.
+        bool blocked = false;
     };
 
     // What the current command did to its own order, to learn whether a
@@ -134,6 +136,7 @@ private:
     void emit(Session& session, M message) noexcept;
     void flush(Session& session) noexcept;
     void drop(Session& session) noexcept;
+    void mark_dirty(Session& session) noexcept;
 
     void rest(OrderId id, Qty qty) noexcept;
     void maker_filled(OrderId id, Qty qty) noexcept;
@@ -146,7 +149,6 @@ private:
     std::vector<Session> sessions_;
     std::vector<std::uint32_t> dirty_;  // slots with unsent bytes
     std::size_t dirty_count_ = 0;
-    std::uint32_t idle_polls_ = 0;
 
     static constexpr std::int32_t kNoSlot = -1;
     std::vector<std::int32_t> slot_of_number_;  // routing table

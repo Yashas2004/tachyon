@@ -81,6 +81,63 @@ TEST(NetFlowControl, ClientThatStopsReadingIsDisconnectedAndOthersCarryOn) {
     EXPECT_EQ(server.publisher_stats().slow_consumer_drops, 1U);
 }
 
+TEST(NetFlowControl, ReaderThatFallsBehindIsResumedByEpollout) {
+    // A client writes a whole burst before reading anything, through a 4 KB
+    // receive window: its reports back up, the server's send() hits EAGAIN,
+    // and the session waits for EPOLLOUT instead of being retried. The send
+    // buffer holds every report, so nothing is dropped: once the client
+    // reads, each EPOLLOUT edge resumes the session until all have arrived.
+    ServerConfig config;
+    config.book = BookConfig{0, 1000, 64};
+    config.max_sessions = 2;
+    config.publisher.send_buffer_bytes = std::size_t{8} << 20;
+    Server server(config);
+    server.start();
+    server.go();
+
+    TestClient client(server.port(), 4096);
+    ASSERT_TRUE(try_logon(client).has_value());
+    // ~4.8 MB of Rejected reports: well past the ~2 MB the two kernel
+    // socket buffers absorb here (see the test above), so the rest has to
+    // wait in the publisher's buffer.
+    constexpr std::uint64_t kBurst = 200'000;
+    std::vector<std::byte> burst(kBurst * sizeof(Cancel));
+    for (std::uint64_t coid = 1; coid <= kBurst; ++coid) {
+        Cancel cancel;
+        cancel.coid = coid;
+        stamp_header(cancel, static_cast<std::uint32_t>(coid + 1));  // Logon was 1
+        (void)write_message(cancel, std::span(burst).subspan((coid - 1) * sizeof(Cancel)));
+    }
+    ASSERT_TRUE(client.send_bytes(burst));
+    // Let the reports pile up against the closed window.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::uint64_t in_order = 0;
+    std::uint64_t received = 0;
+    while (received < kBurst) {
+        const std::vector<Report> r = client.read(1);
+        if (r.empty()) {
+            break;
+        }
+        ++received;
+        if (r[0].type == MsgType::Rejected && r[0].as<Rejected>().coid == received) {
+            ++in_order;
+        }
+    }
+    server.request_stop();
+    server.join();
+
+    EXPECT_EQ(received, kBurst);
+    EXPECT_EQ(in_order, kBurst);
+    const PublisherStats& stats = server.publisher_stats();
+    EXPECT_EQ(stats.slow_consumer_drops, 0U);
+    EXPECT_GT(stats.would_block, 0U) << "the window never closed: the test proves nothing";
+    EXPECT_GT(stats.writable_wakeups, 0U);
+    // Each EAGAIN is followed by at most one wakeup before the next send:
+    // no blind retries in between.
+    EXPECT_LE(stats.writable_wakeups, stats.would_block + 1);
+}
+
 // The real publisher behind a deliberate delay per message, so the book
 // outruns it: the event ring fills, the book stalls, the command ring fills
 // behind it, and the gateway has to hold off. 10 us per message keeps the
@@ -99,7 +156,7 @@ public:
         publisher_.on_message(message);
     }
     void on_batch_end() noexcept { publisher_.on_batch_end(); }
-    void on_idle() noexcept { publisher_.on_idle(); }
+    void on_writable(std::uint32_t slot) noexcept { publisher_.on_writable(slot); }
 
 private:
     ReportPublisher publisher_;

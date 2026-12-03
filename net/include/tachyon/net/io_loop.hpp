@@ -23,7 +23,9 @@
 //      (on_batch_end). Under load an iteration covers more events, so each
 //      send() carries more reports with nothing to tune; at low load an
 //      iteration drains one command's events and flushes them at once, so
-//      no report waits for a batch to fill.
+//      no report waits for a batch to fill. A session whose send() hit
+//      EAGAIN is not retried here until epoll reports it writable (the
+//      gateway's EPOLLOUT edges, handed over in step 3).
 //   3. Read: up to read_budget commands from the gateway (which polls epoll
 //      when due and applies the high/low-water marks), each pushed to the
 //      command ring. A command that finds the ring full is held, and the
@@ -73,6 +75,13 @@ struct IoLoopConfig {
     // iteration lets the I/O thread keep up with commands that produce
     // several events each (fills).
     std::size_t read_budget = 64;
+};
+
+// A handler that writes to the gateway's sessions and wants their EPOLLOUT
+// edges (ReportPublisher).
+template <typename H>
+concept HasWritable = requires(H& handler, std::uint32_t slot) {
+    { handler.on_writable(slot) } noexcept;
 };
 
 // Counted on the I/O thread; read them only after the pipeline joined.
@@ -144,29 +153,28 @@ public:
             }
             stats.events += drained;
 
-            // 2. Flush.
-            if (drained > 0) {
-                if constexpr (HasBatchEnd<Handler>) {
-                    handler.on_batch_end();
-                }
-            } else if constexpr (HasIdle<Handler>) {
-                handler.on_idle();
+            // 2. Flush: whatever is dirty, which is new reports and sessions
+            // that EPOLLOUT re-armed in the last iteration.
+            if constexpr (HasBatchEnd<Handler>) {
+                handler.on_batch_end();
             }
 
-            // 3. Read.
+            // 3. Read, and hand EPOLLOUT edges to the handler.
             std::size_t read = 0;
             if (holding) {
-                if (!commands.try_push(held)) {
-                    // Still full: back to draining, which is what frees it.
-                    continue;
-                }
-                holding = false;
-                if (!shutdown_sent) {
-                    ++stats.commands;
+                if (commands.try_push(held)) {
+                    holding = false;
+                    if (!shutdown_sent) {
+                        ++stats.commands;
+                    }
                 }
             }
-            if (shutdown_sent) {
-                continue;  // waiting for the end marker
+            if (holding || shutdown_sent) {
+                // Not reading (no room, or draining for the end marker),
+                // but sessions may still be waiting for EPOLLOUT.
+                gateway.poll();
+                hand_over_writable(gateway, handler);
+                continue;
             }
             if (stop_.load(std::memory_order_relaxed)) {
                 held = Command::shutdown();
@@ -188,6 +196,7 @@ public:
                 }
                 ++stats.commands;
             }
+            hand_over_writable(gateway, handler);
             if (drained == 0 && read == 0) {
                 ++stats.idle_iterations;
                 // Nothing came in either direction: PAUSE before polling
@@ -203,6 +212,14 @@ public:
 
 private:
     static constexpr std::size_t kBatchPop = 64;  // events per ring pop
+
+    static void hand_over_writable(TcpGateway& gateway, Handler& handler) noexcept {
+        if constexpr (HasWritable<Handler>) {
+            gateway.take_writable([&handler](std::uint32_t slot) { handler.on_writable(slot); });
+        } else {
+            gateway.take_writable([](std::uint32_t) {});
+        }
+    }
 
     static IoLoopConfig checked(const IoLoopConfig& config) {
         if (config.event_budget == 0 || config.read_budget == 0) {
