@@ -9,11 +9,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -56,10 +58,22 @@ std::uint64_t item_count() {
 struct StressCase {
     std::string name;
     bool pinned;
-    bool batch;
+    bool batch;  // consumer pops batches
     std::size_t capacity;
     SpscTuning tuning{};
+    bool batch_push = false;  // producer pushes batches of random size
 };
+
+// Batch sizes for the batched producer: 1 to three times the capacity, so
+// batches are sometimes partly pushed (the ring fills mid-batch) and their
+// runs start at every offset and wrap at every point. xorshift64: cheap and
+// deterministic, so a failure reproduces.
+std::size_t next_batch_size(std::uint64_t& state, std::size_t capacity) {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return 1 + static_cast<std::size_t>(state % (3 * capacity));
+}
 
 // What the consumer saw. Written only by the consumer thread and read after
 // join(), so it needs no synchronization of its own.
@@ -116,11 +130,34 @@ Outcome run(std::uint64_t items, const StressCase& config, const std::vector<int
         if (config.pinned) {
             producer_pinned = pin_current_thread(cpus[0]);
         }
-        for (std::uint64_t seq = 0; seq < items; ++seq) {
-            const Payload p = make_payload(seq);
-            while (!ring->try_push(p)) {
-                cpu_relax();
+        if (!config.batch_push) {
+            for (std::uint64_t seq = 0; seq < items; ++seq) {
+                const Payload p = make_payload(seq);
+                while (!ring->try_push(p)) {
+                    cpu_relax();
+                }
             }
+            return;
+        }
+        std::vector<Payload> batch(3 * Capacity);
+        std::uint64_t state = 0x9E37'79B9'7F4A'7C15ULL;
+        std::uint64_t seq = 0;
+        while (seq < items) {
+            const std::size_t size = static_cast<std::size_t>(
+                std::min<std::uint64_t>(next_batch_size(state, Capacity), items - seq));
+            for (std::size_t i = 0; i < size; ++i) {
+                batch[i] = make_payload(seq + i);
+            }
+            std::size_t done = 0;
+            while (done < size) {
+                const std::size_t pushed = ring->try_push_batch(
+                    std::span<const Payload>(batch.data() + done, size - done));
+                if (pushed == 0) {
+                    cpu_relax();
+                }
+                done += pushed;
+            }
+            seq += size;
         }
     });
 
@@ -175,7 +212,17 @@ INSTANTIATE_TEST_SUITE_P(
                       // The benchmark-only variants must be just as correct.
                       StressCase{"PinnedNoCachedIndex", true, false, 1024,
                                  SpscTuning{.cache_remote_index = false}},
-                      StressCase{"PinnedNoPadding", true, false, 1024, SpscTuning{.pad = false}}),
+                      StressCase{"PinnedNoPadding", true, false, 1024, SpscTuning{.pad = false}},
+                      // Batched pushes, against both kinds of pop and every
+                      // tuning: one tail_ store per batch must still publish
+                      // every slot in it.
+                      StressCase{"PinnedBatchPush", true, false, 1024, {}, true},
+                      StressCase{"PinnedBatchPushBatchPop", true, true, 1024, {}, true},
+                      StressCase{"PinnedBatchPushCapacityTwo", true, true, 2, {}, true},
+                      StressCase{"PinnedBatchPushNoCachedIndex", true, true, 1024,
+                                 SpscTuning{.cache_remote_index = false}, true},
+                      StressCase{"PinnedBatchPushNoPadding", true, true, 1024,
+                                 SpscTuning{.pad = false}, true}),
     [](const ::testing::TestParamInfo<StressCase>& param_info) { return param_info.param.name; });
 
 }  // namespace

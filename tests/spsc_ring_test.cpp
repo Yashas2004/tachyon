@@ -219,6 +219,133 @@ TYPED_TEST(SpscRingTest, CapacityTwo) {
     }
 }
 
+// ---- Batched push ----
+
+TYPED_TEST(SpscRingTest, BatchPushWithEmptySpanPushesNothing) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
+    Ring8 ring;
+    EXPECT_EQ(ring.try_push_batch(std::span<const std::uint64_t>{}), 0U);
+    EXPECT_EQ(ring.size_approx(), 0U);
+    std::uint64_t value = 0;
+    EXPECT_FALSE(ring.try_pop(value));
+}
+
+TYPED_TEST(SpscRingTest, BatchPushIntoAnEmptyRingKeepsOrder) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
+    Ring8 ring;
+    const std::array<std::uint64_t, 5> in{10, 11, 12, 13, 14};
+    ASSERT_EQ(ring.try_push_batch(in), 5U);
+    EXPECT_EQ(ring.size_approx(), 5U);
+    for (const std::uint64_t want : in) {
+        std::uint64_t value = 0;
+        ASSERT_TRUE(ring.try_pop(value));
+        EXPECT_EQ(value, want);
+    }
+}
+
+TYPED_TEST(SpscRingTest, BatchPushTakesTheLongestPrefixThatFits) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
+    Ring8 ring;
+    for (std::uint64_t i = 0; i < 5; ++i) {
+        ASSERT_TRUE(ring.try_push(i));
+    }
+    // Three free slots: the first three of the batch go in, in order.
+    const std::array<std::uint64_t, 6> in{5, 6, 7, 8, 9, 10};
+    ASSERT_EQ(ring.try_push_batch(in), 3U);
+    EXPECT_EQ(ring.size_approx(), 8U);
+    std::array<std::uint64_t, 8> out{};
+    ASSERT_EQ(ring.try_pop_batch(out), 8U);
+    for (std::uint64_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(out[i], i) << i;
+    }
+    // The rest goes in once there is room again.
+    ASSERT_EQ(ring.try_push_batch(std::span(in).subspan(3)), 3U);
+    ASSERT_EQ(ring.try_pop_batch(out), 3U);
+    EXPECT_EQ(out[0], 8U);
+    EXPECT_EQ(out[2], 10U);
+}
+
+TYPED_TEST(SpscRingTest, BatchPushIntoAFullRingPushesNothing) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
+    Ring8 ring;
+    const std::array<std::uint64_t, 8> in{0, 1, 2, 3, 4, 5, 6, 7};
+    ASSERT_EQ(ring.try_push_batch(in), 8U);
+    EXPECT_EQ(ring.try_push_batch(in), 0U);
+    EXPECT_FALSE(ring.try_push(99));
+    EXPECT_EQ(ring.size_approx(), 8U);
+}
+
+TYPED_TEST(SpscRingTest, BatchPushAcrossTheEndOfTheArray) {
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
+    Ring8 ring;
+    // Move head and tail to slot 6.
+    for (std::uint64_t i = 0; i < 6; ++i) {
+        ASSERT_TRUE(ring.try_push(0));
+        std::uint64_t ignored = 0;
+        ASSERT_TRUE(ring.try_pop(ignored));
+    }
+    // Lands in slots 6, 7, 0, 1, 2, 3, 4: two runs.
+    const std::array<std::uint64_t, 7> in{100, 101, 102, 103, 104, 105, 106};
+    ASSERT_EQ(ring.try_push_batch(in), 7U);
+    for (std::uint64_t i = 0; i < 7; ++i) {
+        std::uint64_t value = 0;
+        ASSERT_TRUE(ring.try_pop(value));
+        EXPECT_EQ(value, 100 + i) << i;
+    }
+}
+
+TYPED_TEST(SpscRingTest, BatchAndSinglePushesAndPopsInterleave) {
+    // Every combination of single and batched push and pop, with batch
+    // sizes that do not divide the capacity, so the runs start at every
+    // offset and wrap at every point. FIFO order must hold throughout.
+    using Ring8 = RingOf<TypeParam, std::uint64_t, 8>;
+    Ring8 ring;
+    std::uint64_t next_push = 0;
+    std::uint64_t next_pop = 0;
+    std::array<std::uint64_t, 5> in{};
+    std::array<std::uint64_t, 3> out{};
+    for (int round = 0; round < 10'000; ++round) {
+        const std::size_t want = 1 + static_cast<std::size_t>(round) % in.size();
+        for (std::size_t i = 0; i < want; ++i) {
+            in[i] = next_push + i;
+        }
+        const std::size_t pushed = ring.try_push_batch(std::span(in).first(want));
+        next_push += pushed;
+        if (round % 3 == 0 && ring.try_push(next_push)) {
+            ++next_push;
+        }
+        if (round % 2 == 0) {
+            std::uint64_t value = 0;
+            if (ring.try_pop(value)) {
+                ASSERT_EQ(value, next_pop++);
+            }
+        }
+        const std::size_t got = ring.try_pop_batch(out);
+        for (std::size_t i = 0; i < got; ++i) {
+            ASSERT_EQ(out[i], next_pop++);
+        }
+        ASSERT_LE(next_push - next_pop, 8U);
+    }
+    EXPECT_GT(next_pop, 10'000U);
+}
+
+TYPED_TEST(SpscRingTest, BatchPushCapacityTwo) {
+    RingOf<TypeParam, std::uint64_t, 2> ring;
+    std::array<std::uint64_t, 3> in{};
+    std::array<std::uint64_t, 2> out{};
+    for (std::uint64_t i = 0; i < 100; ++i) {
+        in = {3 * i, 3 * i + 1, 3 * i + 2};
+        ASSERT_EQ(ring.try_push_batch(in), 2U);
+        ASSERT_EQ(ring.try_pop_batch(out), 2U);
+        ASSERT_EQ(out[0], 3 * i);
+        ASSERT_EQ(out[1], 3 * i + 1);
+        ASSERT_EQ(ring.try_push_batch(std::span(in).subspan(2)), 1U);
+        std::uint64_t value = 0;
+        ASSERT_TRUE(ring.try_pop(value));
+        ASSERT_EQ(value, 3 * i + 2);
+    }
+}
+
 TYPED_TEST(SpscRingTest, CarriesEventsByValue) {
     // A large ring belongs on the heap (see the header).
     auto ring = std::make_unique<RingOf<TypeParam, Event, 1024>>();

@@ -33,10 +33,10 @@ struct SpscTuning {
 
 // Bounded, lock-free, single-producer single-consumer FIFO.
 //
-// Exactly one thread may call try_push, and exactly one (other) thread may
-// call try_pop / try_pop_batch. Under that contract every operation is
-// wait-free: a bounded number of steps, no locks, no CAS loops, no
-// allocation (the slots live inside the object) and no exceptions.
+// Exactly one thread may call try_push / try_push_batch, and exactly one
+// (other) thread may call try_pop / try_pop_batch. Under that contract every
+// operation is wait-free: a bounded number of steps, no locks, no CAS loops,
+// no allocation (the slots live inside the object) and no exceptions.
 //
 // ---- Indices ----
 //
@@ -197,6 +197,69 @@ public:
         // store.
         tail_.store(tail + 1, std::memory_order_release);
         return true;
+    }
+
+    // Producer only. Copies the longest prefix of `items` that fits into the
+    // ring, in order, and returns how many it copied (0 if the ring is full).
+    // One release store publishes the whole batch, so the consumer's view of
+    // tail_ (and the line holding it) moves once per batch instead of once
+    // per item: the mirror of try_pop_batch. A batch larger than the free
+    // space goes in as a prefix, so a caller can feed a batch larger than
+    // the ring a piece at a time.
+    [[nodiscard]] std::size_t try_push_batch(std::span<const T> items) noexcept {
+        if (items.empty()) {
+            // Nothing to publish. Returning before any load or store keeps
+            // an empty batch from touching either index line, and from
+            // publishing a tail_ store that announces nothing.
+            return 0;
+        }
+        // relaxed: tail_ is written only by this thread, as in try_push.
+        const std::uint64_t tail = tail_.load(std::memory_order_relaxed);
+
+        std::uint64_t space = Capacity - (tail - cached_head_);
+        if (!Tuning.cache_remote_index || space < items.size()) {
+            // The cache shows less room than the batch needs: refresh once.
+            //
+            // acquire: pairs with the consumer's head_.store(release) in
+            // try_pop and try_pop_batch. Every slot read the consumer did
+            // before that store happens-before our memcpys into those slots
+            // below. If this were relaxed, nothing would order the consumer's
+            // read of a slot before our overwrite of it: a data race (UB),
+            // and on ARM the consumer could still be reading the old bytes
+            // when ours land. x86 TSO never reorders a load with a later
+            // store, so it would hide the bug (see try_push for why the
+            // branch on this value is not enough in C++).
+            cached_head_ = head_.load(std::memory_order_acquire);
+            space = Capacity - (tail - cached_head_);
+            if (space == 0) {
+                return 0;
+            }
+        }
+        const std::size_t count =
+            static_cast<std::size_t>(std::min<std::uint64_t>(space, items.size()));
+
+        // Plain writes: every slot from tail to tail + count is ours until
+        // the tail_ store below publishes them. They occupy at most two
+        // contiguous runs: from the tail's slot to the end of the array,
+        // then from the start.
+        const std::size_t first = index(tail);
+        const std::size_t first_run = std::min(count, Capacity - first);
+        std::memcpy(slot_at(first), items.data(), first_run * sizeof(T));
+        std::memcpy(slot_at(0), items.data() + first_run, (count - first_run) * sizeof(T));
+
+        // release: pairs with the consumer's tail_.load(acquire), as in
+        // try_push, and covers every slot written above, not only the last:
+        // release orders all of this thread's earlier writes before the
+        // store. One store, so the consumer can never see a tail that
+        // includes a slot whose bytes are not yet visible, and never sees
+        // the batch half-published (it may still pop a prefix, which is
+        // fine: each slot it can see is complete). If relaxed, an ARM core
+        // may make the tail_ store visible before the memcpys (store-store
+        // reordering) and the consumer would read stale or half-written
+        // slots; x86 TSO would hide that in hardware, but the compiler could
+        // still sink the memcpys below the store.
+        tail_.store(tail + count, std::memory_order_release);
+        return count;
     }
 
     // Consumer only. Moves the oldest item into `out`; false if empty.
