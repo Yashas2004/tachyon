@@ -4,6 +4,16 @@ Phase 6 measured, profiled and ranked the engine's bottlenecks; nothing was opti
 
 **Summary: the ranked bottlenecks** (details in [Top 5 bottlenecks](#top-5-bottlenecks))
 
+**Status after Phase 7** ([optimizations.md](optimizations.md), same-session before/after):
+
+| # | Bottleneck | Status |
+|---|---|---|
+| 1 | Socket lock contention | **Fixed.** One I/O thread owns every socket: 0 voluntary context switches, no `__lock_sock`; one-connection p50 at 300K/s 20.1 → 3.4 µs. |
+| 2 | Publisher syscall-bound with many sessions | **Remaining, and worse at moderate load.** Reports per `send()` on 64 connections stay at ~1.4–1.7; with recv and send on one thread, p50 at 400K/s rose 40 → 270 µs, though saturation rose 0.54 → 0.62M/s. Next step: shard sessions across I/O threads. |
+| 3 | Event-ring coherence stall | **Fixed.** One `tail_` commit per popped command batch: saturated pipeline 12.6 → 43.6M/s. |
+| 4 | Loopback TCP round-trip floor | **Remaining** (out of scope). The one-connection p50 now sits at this floor. |
+| 5 | Order id map | **Remaining** (out of scope). Now relevant: the book thread is bound by matching. |
+
 1. **Socket lock contention.** The gateway (`recv`) and the publisher (`send`) use each TCP socket from two threads. When their calls overlap, the kernel puts the loser to sleep in `__lock_sock`.
    - From ~225K orders/s on one connection, both threads sleep ~35K times per second.
    - Order-to-ack p50 steps from 4.4 µs to 18–24 µs as a result. This is the step at ~250K/s.
@@ -361,6 +371,8 @@ Ranked by the end-to-end gain fixing each would bring, estimated from the measur
 
 ### 1. Gateway and publisher contend for each socket's lock and sleep
 
+> **Phase 7: fixed** by the single I/O thread ([optimizations.md](optimizations.md#fix-b-one-io-thread-owns-every-socket)). The estimate below held: p50 returned to ~3.4–4.1 µs up to 350K/s. The risk noted below also materialized: the one thread now pays every syscall, see bottleneck 2.
+
 - **Evidence:**
   - The (c) sweep:
     - p50 goes from 4.4–4.6 µs at ≤200K/s to 8.8 µs at 225K/s, then 18–24 µs at 250–350K/s;
@@ -383,6 +395,8 @@ Ranked by the end-to-end gain fixing each would bring, estimated from the measur
 
 ### 2. The publisher is syscall-bound with many sessions
 
+> **Phase 7: remaining.** Flushing once per I/O loop iteration did not raise reports per `send()` with 64 sessions (1.43 → 1.64 saturated, ~1.4 paced), and the sends now share a thread with the reads, so moderate-load latency got worse ([optimizations.md](optimizations.md#many-connections-64-connections-one-client-process)). The fix is now sharding sessions across I/O threads, plus a flush deadline.
+
 - **Evidence:**
   - From (b): 1.56 reports per `send`, ~1.76 µs of kernel time per `send`, so ~1.13 µs of kernel per report against 0.17 µs of our code.
   - The publisher is 75% kernel at 500K/s on 64 connections.
@@ -398,6 +412,8 @@ Ranked by the end-to-end gain fixing each would bring, estimated from the measur
 - **Risk and complexity:** low–medium for the flush policy. A few dozen lines in `ReportPublisher`; per-session ordering is unaffected because each session's buffer stays FIFO. The risk is latency at moderate load if the bound T is set too high, so sweep it. Sharding would be high risk.
 
 ### 3. The event-ring push stalls on cache coherence (the book stage's ~4×)
+
+> **Phase 7: fixed** by fix 1 below, taken further: one commit per popped *batch* of commands, not per command, since commands average 1.16 events ([optimizations.md](optimizations.md#fix-a-batched-event-publishing-bottleneck-3)). `MatchAndPush/0` 11.1 → 32.8M/s, `Throughput/Pipeline` 12.6 → 43.6M/s. Fixes 2 and 3 (padding, consumer back-off) were not needed.
 
 - **Evidence:**
   - From (a): pushing to the event ring while the publisher polls costs ~75 ns per command; with a lagging consumer it costs ~1 ns.
@@ -420,6 +436,8 @@ Ranked by the end-to-end gain fixing each would bring, estimated from the measur
 
 ### 4. The kernel's loopback TCP path is the round-trip floor
 
+> **Phase 7: remaining, out of scope.** With the lock contention gone, the one-connection p50 (3.0–4.1 µs up to 350K/s) is this floor.
+
 - **Evidence:**
   - From (d): 3.87 µs of the 4.2–4.5 µs order-to-ack median at 100K/s is the kernel, measured without our code; our code is ≤ ~0.5 µs.
   - One `send` costs ~2.2 µs regardless of size.
@@ -434,6 +452,8 @@ Ranked by the end-to-end gain fixing each would bring, estimated from the measur
 - **Risk and complexity:** high. It is a new transport with its own protocol and session handling, kernel bypass is unavailable on WSL2, and both are out of scope for small changes. Listed because it is the largest remaining share of latency, not because it is cheap.
 
 ### 5. The order id map dominates single-threaded matching
+
+> **Phase 7: remaining, out of scope, and now relevant.** With bottleneck 3 fixed, the saturated pipeline runs at ~85% of `PopAndMatch`: the book thread is bound by matching, of which the map is ~35%.
 
 - **Evidence:**
   - The map takes 35% of `Baseline/SingleThread` (flowgen replay), 30% of `BM_AddCancel` and 46% of `BM_AddCrossing`.

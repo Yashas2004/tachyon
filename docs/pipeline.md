@@ -8,6 +8,8 @@ gateway --Command ring--> book --Outbound ring--> publisher
 
 This note records what the pipeline costs on top of matching alone, the latency it delivers at fixed offered rates, and what happens when a stage stalls.
 
+> **Phase 7 update.** These are the Phase 4 measurements. Phase 7 replaced the sink's one-event lookahead with staging, committed once per popped command batch, and the saturated pipeline now runs at ~43M commands/s, up from ~13M in the same session. See [optimizations.md](optimizations.md#fix-a-batched-event-publishing-bottleneck-3).
+
 **Summary**
 - **Throughput:** the pipeline sustains 15–16M commands/s, against 64M/s for the same stream on one thread.
   - The book thread is the bottleneck: on top of matching, it pays for a ring pop per command and a ring push per event.
