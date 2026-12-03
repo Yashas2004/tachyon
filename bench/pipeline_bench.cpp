@@ -23,6 +23,37 @@
 //   Stall/*                 Latency at 1M/s, with the publisher busy for
 //                           50 us every 10K messages, with default and with
 //                           small rings.
+//   BookStage/*             the book stage taken apart, to see where its
+//                           per-command cost goes beyond Baseline's pure
+//                           matching. Each adds one piece; all replay the
+//                           same stream unpaced, with no clock reads:
+//                             PopOnly       a producer thread pushes the
+//                                           commands into a command ring;
+//                                           the book thread pops batches
+//                                           and only reads them (ring and
+//                                           cache-line transfer cost)
+//                             PopAndMatch   ... and applies them to a book
+//                                           with a counting sink (no event
+//                                           ring)
+//                             MatchAndCopy  one thread: matching through
+//                                           the same one-event lookahead,
+//                                           building the same Outbound
+//                                           messages, copied into a local
+//                                           array the size of the event
+//                                           ring (no ring, no other core)
+//                             MatchAndPush  the book thread matches from an
+//                                           in-memory array through the
+//                                           pipeline's RingSink into an
+//                                           event ring that a third thread
+//                                           drains (no command ring).
+//                                           drain_every_ns:0 drains as the
+//                                           publisher does, polling
+//                                           continuously; :20000 drains
+//                                           everything, then waits 20 us
+//                                           without touching the ring, so
+//                                           the two cores rarely share the
+//                                           ring's lines at the same time
+//                           Throughput/Pipeline is all of them at once.
 //   Environment/SchedulingGaps
 //                           no pipeline: a pinned thread on each of the
 //                           three CPUs spins reading the clock and counts
@@ -41,9 +72,12 @@
 #include "tachyon/order_book.hpp"
 #include "tachyon/pipeline.hpp"
 #include "tachyon/pipeline_messages.hpp"
+#include "tachyon/spsc_ring.hpp"
 
 #include <benchmark/benchmark.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -282,6 +316,259 @@ void BM_SingleThread(benchmark::State& state) {
                             static_cast<std::int64_t>(commands.size()));
 }
 
+// ---- Book-stage decomposition ----
+
+// The pipeline's own batch size and ring types, so the pieces are measured
+// with what the pipeline runs.
+using PipelineType = Pipeline<UnpacedSource, LatencyHandler>;
+constexpr std::size_t kBatch = PipelineType::kBatch;
+using CommandRing = PipelineType::CommandRing;
+using EventRing = PipelineType::EventRing;
+using EventSink = PipelineType::Sink;
+
+// Runs `first` and `second` on two pinned threads, released together, and
+// returns the seconds from release until both have finished. Thread
+// creation and pinning happen before the clock starts.
+template <typename First, typename Second>
+double run_pair(int first_cpu, int second_cpu, First first, Second second) {
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    const auto stage = [&](int cpu, auto& body) {
+        (void)tachyon::pin_current_thread(cpu);
+        ready.fetch_add(1, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) {
+            tachyon::cpu_relax();
+        }
+        body();
+    };
+    std::thread a([&] { stage(first_cpu, first); });
+    std::thread b([&] { stage(second_cpu, second); });
+    while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::yield();
+    }
+    const auto start = std::chrono::steady_clock::now();
+    go.store(true, std::memory_order_release);
+    a.join();
+    b.join();
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    return elapsed.count();
+}
+
+// Pushes every command into the ring, as the gateway does with an unpaced
+// source: spin (with PAUSE) while the ring is full.
+void produce_commands(CommandRing& ring, std::span<const Command> commands,
+                      std::uint64_t& full_spins) {
+    for (const Command& command : commands) {
+        while (!ring.try_push(command)) {
+            ++full_spins;
+            tachyon::cpu_relax();
+        }
+    }
+}
+
+// Pops `count` commands in batches, as run_book does, calling `use` on each.
+template <typename Use>
+void consume_commands(CommandRing& ring, std::size_t count, std::uint64_t& empty_polls,
+                      Use use) {
+    std::array<Command, kBatch> batch;
+    std::size_t received = 0;
+    while (received < count) {
+        const std::size_t n = ring.try_pop_batch(batch);
+        if (n == 0) {
+            ++empty_polls;
+            tachyon::cpu_relax();
+            continue;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            use(batch[i]);
+        }
+        received += n;
+    }
+}
+
+void report_book_stage(benchmark::State& state, std::size_t commands, std::uint64_t empty_polls,
+                       std::uint64_t full_spins) {
+    const auto total = static_cast<double>(state.iterations()) * static_cast<double>(commands);
+    state.SetItemsProcessed(static_cast<std::int64_t>(total));
+    // Spins of the stage waiting for the other: which side was the bottleneck.
+    state.counters["empty_polls_per_cmd"] = static_cast<double>(empty_polls) / total;
+    state.counters["full_spins_per_cmd"] = static_cast<double>(full_spins) / total;
+}
+
+void BM_BookPopOnly(benchmark::State& state) {
+    if (g_cpus.size() < 3) {
+        state.SkipWithError("needs three CPUs to pin to");
+        return;
+    }
+    const std::span<const Command> commands(stream());
+    std::uint64_t empty_polls = 0;
+    std::uint64_t full_spins = 0;
+    std::uint64_t checksum = 0;
+    for (auto _ : state) {
+        auto ring = std::make_unique<CommandRing>();
+        const double seconds = run_pair(
+            g_cpus[0], g_cpus[1], [&] { produce_commands(*ring, commands, full_spins); },
+            [&] {
+                consume_commands(*ring, commands.size(), empty_polls,
+                                 [&](const Command& c) { checksum += c.id; });
+            });
+        state.SetIterationTime(seconds);
+    }
+    benchmark::DoNotOptimize(checksum);
+    report_book_stage(state, commands.size(), empty_polls, full_spins);
+}
+
+void BM_BookPopAndMatch(benchmark::State& state) {
+    if (g_cpus.size() < 3) {
+        state.SkipWithError("needs three CPUs to pin to");
+        return;
+    }
+    const std::span<const Command> commands(stream());
+    std::uint64_t empty_polls = 0;
+    std::uint64_t full_spins = 0;
+    for (auto _ : state) {
+        auto ring = std::make_unique<CommandRing>();
+        CountingSink sink;
+        auto book = std::make_unique<tachyon::OrderBook<CountingSink>>(book_config(), sink);
+        const double seconds = run_pair(
+            g_cpus[0], g_cpus[1], [&] { produce_commands(*ring, commands, full_spins); },
+            [&] {
+                consume_commands(*ring, commands.size(), empty_polls,
+                                 [&](const Command& c) { (void)tachyon::apply(*book, c); });
+            });
+        state.SetIterationTime(seconds);
+        benchmark::DoNotOptimize(sink.events);
+    }
+    report_book_stage(state, commands.size(), empty_polls, full_spins);
+}
+
+// RingSink's lookahead and Outbound construction (pipeline.hpp), copying
+// each message into a circular array of the event ring's size instead of
+// pushing it to the ring. Kept in step with RingSink by hand: it exists only
+// to subtract from BookStage/MatchAndPush.
+class LocalCopySink {
+public:
+    void begin_command(tachyon::Seq seq, std::uint64_t ingress_ns,
+                       tachyon::CommandType type) noexcept {
+        seq_ = seq;
+        ingress_ns_ = ingress_ns;
+        type_ = type;
+    }
+    void on_event(const tachyon::Event& event) noexcept {
+        if (has_pending_) {
+            copy(pending_);
+        }
+        pending_.event = event;
+        pending_.ingress_ns = ingress_ns_;
+        pending_.seq = seq_;
+        pending_.flags = 0;
+        pending_.command_type = type_;
+        has_pending_ = true;
+    }
+    void end_command() noexcept {
+        pending_.flags = Outbound::kLastOfCommand;
+        copy(pending_);
+        has_pending_ = false;
+    }
+    [[nodiscard]] std::uint64_t events() const noexcept { return events_; }
+
+private:
+    void copy(const Outbound& message) noexcept {
+        slots_[events_ % slots_.size()] = message;
+        ++events_;
+    }
+
+    std::vector<Outbound> slots_ = std::vector<Outbound>(EventRing::capacity());
+    Outbound pending_{};
+    bool has_pending_ = false;
+    tachyon::Seq seq_ = 0;
+    std::uint64_t ingress_ns_ = 0;
+    tachyon::CommandType type_ = tachyon::CommandType::AddLimit;
+    std::uint64_t events_ = 0;
+};
+
+void BM_BookMatchAndCopy(benchmark::State& state) {
+    const std::span<const Command> commands(stream());
+    std::uint64_t events = 0;
+    for (auto _ : state) {
+        auto sink = std::make_unique<LocalCopySink>();
+        auto book = std::make_unique<tachyon::OrderBook<LocalCopySink>>(book_config(), *sink);
+        const auto start = std::chrono::steady_clock::now();
+        tachyon::Seq seq = 0;
+        for (const Command& command : commands) {
+            sink->begin_command(seq, command.ingress_ns, command.type);
+            (void)tachyon::apply(*book, command);
+            sink->end_command();
+            ++seq;
+        }
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        state.SetIterationTime(elapsed.count());
+        events += sink->events();
+    }
+    const auto total = static_cast<double>(state.iterations()) * static_cast<double>(commands.size());
+    state.SetItemsProcessed(static_cast<std::int64_t>(total));
+    state.counters["events_per_cmd"] = static_cast<double>(events) / total;
+}
+
+void BM_BookMatchAndPush(benchmark::State& state) {
+    if (g_cpus.size() < 3) {
+        state.SkipWithError("needs three CPUs to pin to");
+        return;
+    }
+    const std::span<const Command> commands(stream());
+    const auto drain_every_ns = static_cast<std::uint64_t>(state.range(0));
+    std::uint64_t empty_polls = 0;
+    std::uint64_t full_spins = 0;
+    std::uint64_t events = 0;
+    for (auto _ : state) {
+        auto ring = std::make_unique<EventRing>();
+        auto sink = std::make_unique<EventSink>(*ring);
+        auto book = std::make_unique<tachyon::OrderBook<EventSink>>(book_config(), *sink);
+        // The book side, exactly as run_book drives the sink.
+        const auto match = [&] {
+            tachyon::Seq seq = 0;
+            for (const Command& command : commands) {
+                sink->begin_command(seq, command.ingress_ns, command.type);
+                (void)tachyon::apply(*book, command);
+                sink->end_command();
+                ++seq;
+            }
+            sink->end_of_stream(seq);
+        };
+        // The publisher side with nothing to do but pop. With a drain
+        // interval, it waits on its own clock (no shared line) once the
+        // ring is empty.
+        const auto drain = [&] {
+            std::array<Outbound, kBatch> batch;
+            while (true) {
+                const std::size_t n = ring->try_pop_batch(batch);
+                if (n == 0) {
+                    ++empty_polls;
+                    if (drain_every_ns != 0) {
+                        const std::uint64_t until = LatencyClock::now_ns() + drain_every_ns;
+                        while (LatencyClock::now_ns() < until) {
+                            tachyon::cpu_relax();
+                        }
+                    }
+                    tachyon::cpu_relax();
+                    continue;
+                }
+                if (batch[n - 1].end_of_stream()) {
+                    return;
+                }
+            }
+        };
+        const double seconds = run_pair(g_cpus[1], g_cpus[2], match, drain);
+        state.SetIterationTime(seconds);
+        full_spins += sink->full_spins();
+        events += sink->events();
+    }
+    report_book_stage(state, commands.size(), empty_polls, full_spins);
+    state.counters["events_per_cmd"] =
+        static_cast<double>(events) /
+        (static_cast<double>(state.iterations()) * static_cast<double>(commands.size()));
+}
+
 // Spins on each pipeline CPU in turn for 0.5 s, reading the clock in a
 // tight loop. Consecutive reads are normally ~20 ns apart; a longer gap
 // means the thread was not running (the host or the guest kernel took the
@@ -335,6 +622,15 @@ void register_all() {
         benchmark::RegisterBenchmark(name, fn)->UseManualTime()->Unit(benchmark::kMillisecond);
     };
     add("Baseline/SingleThread", BM_SingleThread);
+    add("BookStage/PopOnly", BM_BookPopOnly);
+    add("BookStage/PopAndMatch", BM_BookPopAndMatch);
+    add("BookStage/MatchAndCopy", BM_BookMatchAndCopy);
+    benchmark::RegisterBenchmark("BookStage/MatchAndPush", BM_BookMatchAndPush)
+        ->Arg(0)
+        ->Arg(20'000)
+        ->ArgName("drain_every_ns")
+        ->UseManualTime()
+        ->Unit(benchmark::kMillisecond);
     add("Throughput/Pipeline", [](benchmark::State& s) { run(s, RunSpec{}); });
     add("Throughput/PipelineSinglePop",
         [](benchmark::State& s) { run<4096, 16384, false>(s, RunSpec{}); });
