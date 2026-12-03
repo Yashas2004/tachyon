@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <time.h>
+
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -40,18 +42,108 @@ TEST_F(TscClockTest, CalibratesToAPlausibleRate) {
     EXPECT_LT(TscClock::ticks_per_ns(), 6.0);
 }
 
-TEST_F(TscClockTest, TracksSteadyClockWithinPointOnePercent) {
-    const std::uint64_t steady_start = now_ns();
-    const std::uint64_t tsc_start = TscClock::now_ns();
-    while (now_ns() - steady_start < 50'000'000) {
+// Why this test compares against two clocks.
+//
+// It used to require TscClock to track steady_clock (CLOCK_MONOTONIC) within
+// 0.1% over 50 ms, and failed about 1 run in 100 here. The cause is the
+// reference, not the TSC: the time-sync daemon disciplines CLOCK_MONOTONIC
+// to wall time by retuning the kernel's tick length (adjtimex ADJ_TICK),
+// and on this WSL2 guest it keeps retuning it. Measured: CLOCK_MONOTONIC
+// runs ~2.8% slower than CLOCK_MONOTONIC_RAW, with tick moving between 9664
+// and 9741 (USER_HZ 100), so its rate steps by up to ~0.8%; in 15 s
+// samples, 0.1-1.3e-3 of rate deviation per 50 ms window was typical,
+// idle or loaded, and one 50 ms window under load was 1.8% off. Against
+// CLOCK_MONOTONIC_RAW (the TSC clocksource with a fixed multiplier, never
+// adjusted) the TSC's rate varied by at most 3e-5.
+// A second, smaller cause: the two clocks were read as two separate calls,
+// so a preemption between them (0.1-0.8 ms gaps are routine here) skewed
+// the pair.
+//
+// So the test now checks:
+//   - the property latency measurement depends on, precisely: TscClock's
+//     rate against CLOCK_MONOTONIC_RAW is the same over two consecutive
+//     50 ms windows, within 0.01% (ten times tighter than before);
+//   - plausibility against steady_clock, which TscClock is calibrated
+//     against, with the bound the kernel guarantees rather than one tuned
+//     to this host: adjtimex accepts a tick within +-10% of nominal (plus
+//     +-500 ppm of frequency), so steady_clock may run anywhere from 0.9 to
+//     1.1 times its nominal rate, and its rate at calibration and its rate
+//     now may sit at opposite ends. The TSC/steady ratio must therefore lie
+//     in [0.9 / 1.1, 1.1 / 0.9], about [0.818, 1.222]. A broken conversion
+//     (wrong units, a wrong fixed-point shift) is off by a factor of 2 or
+//     more, which this still catches.
+// Each sample reads the clocks back to back between two steady_clock reads
+// and keeps the narrowest of 16 tries, as TscClock::calibrate() does.
+
+std::uint64_t raw_now_ns() noexcept {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+    return static_cast<std::uint64_t>(t.tv_sec) * 1'000'000'000U +
+           static_cast<std::uint64_t>(t.tv_nsec);
+}
+
+struct ClockSample {
+    std::uint64_t steady_ns = 0;  // midpoint of the bracket
+    std::uint64_t raw_ns = 0;
+    std::uint64_t tsc_ns = 0;
+    std::uint64_t bracket_ns = ~std::uint64_t{0};
+};
+
+ClockSample sample_clocks() noexcept {
+    ClockSample best;
+    for (int i = 0; i < 16; ++i) {
+        const std::uint64_t before = now_ns();
+        const std::uint64_t raw = raw_now_ns();
+        const std::uint64_t tsc = TscClock::now_ns();
+        const std::uint64_t after = now_ns();
+        if (after - before < best.bracket_ns) {
+            best = ClockSample{before + (after - before) / 2, raw, tsc, after - before};
+        }
     }
-    const std::uint64_t steady_elapsed = now_ns() - steady_start;
-    const std::uint64_t tsc_elapsed = TscClock::now_ns() - tsc_start;
-    const double ratio = static_cast<double>(tsc_elapsed) / static_cast<double>(steady_elapsed);
-    EXPECT_NEAR(ratio, 1.0, 0.001);
-    // Same origin at calibration, so the two clocks still nearly agree.
-    const auto offset = static_cast<double>(TscClock::now_ns()) - static_cast<double>(now_ns());
-    EXPECT_LT(std::abs(offset), 1'000'000.0) << "offset " << offset << " ns";
+    return best;
+}
+
+void spin_for_ns(std::uint64_t ns) noexcept {
+    const std::uint64_t start = now_ns();
+    while (now_ns() - start < ns) {
+    }
+}
+
+TEST_F(TscClockTest, RunsAtAConstantRateAgainstTheRawClock) {
+    const ClockSample a = sample_clocks();
+    spin_for_ns(50'000'000);
+    const ClockSample b = sample_clocks();
+    spin_for_ns(50'000'000);
+    const ClockSample c = sample_clocks();
+    const auto rate = [](const ClockSample& from, const ClockSample& to) {
+        return static_cast<double>(to.tsc_ns - from.tsc_ns) /
+               static_cast<double>(to.raw_ns - from.raw_ns);
+    };
+    const double first = rate(a, b);
+    const double second = rate(b, c);
+    EXPECT_NEAR(second / first, 1.0, 1e-4)
+        << "rates " << first << " and " << second << "; brackets " << a.bracket_ns << ", "
+        << b.bracket_ns << ", " << c.bracket_ns << " ns";
+}
+
+TEST_F(TscClockTest, TracksSteadyClockWithinItsTickAdjustments) {
+    // The kernel's limits on steady_clock's rate (see above).
+    constexpr double kLow = 0.9 / 1.1;
+    constexpr double kHigh = 1.1 / 0.9;
+    const std::uint64_t calibrated_at = now_ns();
+    TscClock::calibrate();  // fresh: the offset check below is from here
+    const ClockSample start = sample_clocks();
+    spin_for_ns(50'000'000);
+    const ClockSample end = sample_clocks();
+    const double ratio = static_cast<double>(end.tsc_ns - start.tsc_ns) /
+                         static_cast<double>(end.steady_ns - start.steady_ns);
+    EXPECT_GT(ratio, kLow);
+    EXPECT_LT(ratio, kHigh);
+    // Same origin at calibration, so the clocks can have drifted apart by
+    // at most (kHigh - 1) of the time since, plus the sample's bracket.
+    const auto since = static_cast<double>(end.steady_ns - calibrated_at);
+    const auto offset = static_cast<double>(end.tsc_ns) - static_cast<double>(end.steady_ns);
+    EXPECT_LT(std::abs(offset), (kHigh - 1.0) * since + 1'000'000.0) << "offset " << offset << " ns";
 }
 
 TEST_F(TscClockTest, MonotonicOnOneThread) {
@@ -74,6 +166,10 @@ TEST_F(TscClockTest, MonotonicOnOneThread) {
 // before the load that received the other reading, which shows up here as
 // a reading from "before" the message (seen under ASan, thousands of times
 // per 100K rounds) without any offset between the cores.
+//
+// Both sides run on threads of their own: pinning the test's main thread
+// would leave it pinned for every later test in the process (and a
+// --gtest_repeat run of this test would then find one allowed CPU and skip).
 TEST_F(TscClockTest, ConsistentAcrossCores) {
     const std::vector<int> cpus = pick_cpus(2);
     if (cpus.size() < 2) {
@@ -99,20 +195,23 @@ TEST_F(TscClockTest, ConsistentAcrossCores) {
             to_a.store(mine, std::memory_order_release);
         }
     });
-    pin_current_thread(cpus[0]);
     std::uint64_t a_backwards = 0;
-    std::uint64_t last_seen = 0;
-    for (int i = 0; i < kRounds; ++i) {
-        to_b.store(TscClock::ordered_ticks(), std::memory_order_release);
-        std::uint64_t from_b = 0;
-        while ((from_b = to_a.load(std::memory_order_acquire)) == last_seen) {
-            cpu_relax();
+    std::thread a([&] {
+        pin_current_thread(cpus[0]);
+        std::uint64_t last_seen = 0;
+        for (int i = 0; i < kRounds; ++i) {
+            to_b.store(TscClock::ordered_ticks(), std::memory_order_release);
+            std::uint64_t from_b = 0;
+            while ((from_b = to_a.load(std::memory_order_acquire)) == last_seen) {
+                cpu_relax();
+            }
+            last_seen = from_b;
+            if (TscClock::ordered_ticks() < from_b) {
+                ++a_backwards;
+            }
         }
-        last_seen = from_b;
-        if (TscClock::ordered_ticks() < from_b) {
-            ++a_backwards;
-        }
-    }
+    });
+    a.join();
     b.join();
     EXPECT_EQ(a_backwards, 0U);
     EXPECT_EQ(b_backwards.load(), 0U);
