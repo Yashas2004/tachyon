@@ -1,13 +1,13 @@
 #pragma once
 
-// The TCP gateway: the pipeline's command source (CommandSource and
-// AcceptsBacklogProbe in pipeline.hpp). It runs on the pipeline's gateway
-// thread and owns the listening socket, the epoll instance and the read
-// side of every session.
+// The TCP gateway: the read side of the server's I/O thread (io_loop.hpp).
+// It owns the listening socket, the epoll instance and the read side of
+// every session.
 //
-// Each next() call returns one Command decoded from some session's bytes:
-// an order request, or a Passthrough carrying a session control message
-// (control.hpp). It busy-polls; nothing blocks.
+// Each try_next() call returns at most one Command decoded from some
+// session's bytes: an order request, or a Passthrough carrying a session
+// control message (control.hpp). Nothing blocks. (next() wraps it in a
+// loop, for use as a pipeline's CommandSource.)
 //
 // Reading: edge-triggered epoll. An edge says "new bytes arrived" once, so
 // after one the gateway reads that socket until EAGAIN, or until it decides
@@ -28,9 +28,11 @@
 //                   assembler, expected inbound seq, ready list
 //   fd              opened and registered by the gateway; after SessionOpen
 //                   the publisher also writes to it and is the one to
-//                   close() it (after SessionClose), so a fd number is never
-//                   recycled while either thread might still use it. A
-//                   session that never logged on is closed by the gateway.
+//                   close() it, once it has processed SessionClose and sent
+//                   every report queued before it. A session that never
+//                   logged on is closed by the gateway. Both run on the one
+//                   I/O thread, so no other thread can be using an fd
+//                   number when it is closed and recycled.
 //
 // No allocation after construction: slots, buffers and the ready list are
 // all sized up front. accept() may only take a free pre-allocated slot.

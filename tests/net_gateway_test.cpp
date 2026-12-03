@@ -1,9 +1,11 @@
-// The TCP gateway on its own: a real pipeline with the gateway as its
-// source, and a handler that records what reaches the publisher stage (the
-// report publisher comes later). Checks what the gateway turns bytes into.
+// The TCP gateway on its own: the server's two-thread pipeline with the
+// gateway in the I/O loop and, in place of the report publisher, a handler
+// that records what comes back from the book. Checks what the gateway turns
+// bytes into.
 
 #include "tachyon/net/control.hpp"
 #include "tachyon/net/gateway.hpp"
+#include "tachyon/net/io_loop.hpp"
 #include "tachyon/net/shared_state.hpp"
 #include "tachyon/pipeline.hpp"
 
@@ -48,12 +50,13 @@ protected:
     GatewayTest()
         : shared_(4, 8),
           gateway_(GatewayConfig{}, shared_),
-          pipeline_(config(), gateway_, handler_) {
+          io_(gateway_, handler_),
+          pipeline_(config(), io_) {
         EXPECT_TRUE(pipeline_.start());
         pipeline_.go();
     }
     ~GatewayTest() override {
-        gateway_.request_stop();
+        io_.request_stop();
         pipeline_.join();
         // Sessions handed to the "publisher": close their fds here.
         for (const Outbound& message : handler_.snapshot()) {
@@ -66,8 +69,8 @@ protected:
         }
     }
 
-    static PipelineConfig config() {
-        PipelineConfig c;
+    static DuplexConfig config() {
+        DuplexConfig c;
         c.book = BookConfig{0, 1000, 64};
         return c;
     }
@@ -81,7 +84,8 @@ protected:
     SharedSessionState shared_;
     TcpGateway gateway_;
     RecordingHandler handler_;
-    Pipeline<TcpGateway, RecordingHandler, 512, 4096> pipeline_;
+    IoLoop<RecordingHandler> io_;
+    DuplexPipeline<IoLoop<RecordingHandler>, 512, 4096> pipeline_;
 };
 
 TEST_F(GatewayTest, LogonThenOrdersBecomeCommandsWithScopedIds) {

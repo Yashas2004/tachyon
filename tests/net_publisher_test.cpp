@@ -1,7 +1,9 @@
-// The report publisher behind the TCP gateway: a real pipeline with both,
-// and clients on loopback reading the reports the publisher writes.
+// The report publisher behind the TCP gateway: both in the server's I/O
+// loop, with the book on its own thread, and clients on loopback reading
+// the reports the publisher writes.
 
 #include "tachyon/net/gateway.hpp"
+#include "tachyon/net/io_loop.hpp"
 #include "tachyon/net/publisher.hpp"
 #include "tachyon/net/shared_state.hpp"
 #include "tachyon/pipeline.hpp"
@@ -25,12 +27,13 @@ protected:
         : shared_(4, 8),
           gateway_(GatewayConfig{}, shared_),
           publisher_(publisher_config(), shared_),
-          pipeline_(pipeline_config(), gateway_, publisher_) {
+          io_(gateway_, publisher_),
+          pipeline_(pipeline_config(), io_) {
         EXPECT_TRUE(pipeline_.start());
         pipeline_.go();
     }
     ~PublisherTest() override {
-        gateway_.request_stop();
+        io_.request_stop();
         pipeline_.join();
     }
 
@@ -39,8 +42,8 @@ protected:
         c.max_orders = kMaxOrders;
         return c;
     }
-    static PipelineConfig pipeline_config() {
-        PipelineConfig c;
+    static DuplexConfig pipeline_config() {
+        DuplexConfig c;
         c.book = BookConfig{0, 1000, kMaxOrders};
         return c;
     }
@@ -76,7 +79,8 @@ protected:
     SharedSessionState shared_;
     TcpGateway gateway_;
     ReportPublisher publisher_;
-    Pipeline<TcpGateway, ReportPublisher, 512, 4096> pipeline_;
+    IoLoop<ReportPublisher> io_;
+    DuplexPipeline<IoLoop<ReportPublisher>, 512, 4096> pipeline_;
 };
 
 TEST_F(PublisherTest, FillReportsReachTakerAndMakerWithTheirOwnIds) {

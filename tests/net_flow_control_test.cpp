@@ -7,6 +7,7 @@
 //     ring, and nothing is lost or reordered.
 
 #include "tachyon/net/gateway.hpp"
+#include "tachyon/net/io_loop.hpp"
 #include "tachyon/net/publisher.hpp"
 #include "tachyon/net/server.hpp"
 #include "tachyon/net/shared_state.hpp"
@@ -84,7 +85,8 @@ TEST(NetFlowControl, ClientThatStopsReadingIsDisconnectedAndOthersCarryOn) {
 // outruns it: the event ring fills, the book stalls, the command ring fills
 // behind it, and the gateway has to hold off. 10 us per message keeps the
 // publisher the bottleneck by a wide margin even under TSan, where every
-// other stage is slowed too.
+// other stage is slowed too. The delay runs on the I/O thread, between
+// reads, exactly where the real publisher's encoding and sends run.
 class SlowPublisher {
 public:
     SlowPublisher(const PublisherConfig& config, SharedSessionState& shared)
@@ -114,9 +116,19 @@ TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
     publisher_config.max_orders = kMaxOrders;
     publisher_config.send_buffer_bytes = std::size_t{1} << 20;
     SlowPublisher publisher(publisher_config, shared);
-    PipelineConfig pipeline_config;
+    // The slow publisher now runs on the same thread as the reads, so the
+    // command ring backs up only if an iteration reads more commands than
+    // the loop drains events: with one event per Cancel and the default
+    // budgets (256 events drained, 64 commands read) the reads are the
+    // slower side and the ring never fills. Draining at most 16 events per
+    // iteration against 64 reads makes the backlog structural, as a book
+    // slower than the reads would.
+    IoLoopConfig io_config;
+    io_config.event_budget = 16;
+    IoLoop<SlowPublisher> io(gateway, publisher, io_config);
+    DuplexConfig pipeline_config;
     pipeline_config.book = BookConfig{0, 1000, kMaxOrders};
-    Pipeline<TcpGateway, SlowPublisher, 64, 64> pipeline(pipeline_config, gateway, publisher);
+    DuplexPipeline<IoLoop<SlowPublisher>, 64, 64> pipeline(pipeline_config, io);
     pipeline.start();
     pipeline.go();
 
@@ -151,7 +163,7 @@ TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
         }
     }
     sender.join();
-    gateway.request_stop();
+    io.request_stop();
     pipeline.join();
 
     EXPECT_TRUE(sent.load());
@@ -159,8 +171,9 @@ TEST(NetFlowControl, BackedUpRingPausesTheGatewayWithoutLossOrReordering) {
     EXPECT_EQ(in_order, kBurst);
     EXPECT_GT(gateway.stats().pauses, 0U);
     EXPECT_GT(gateway.stats().paused_ns, 0U);
-    // The marks kept the gateway off a full ring.
-    EXPECT_EQ(pipeline.stats().cmd_ring_full_spins, 0U);
+    // The marks kept the gateway off a full ring: no command ever had to
+    // be held for room.
+    EXPECT_EQ(io.stats().held, 0U);
 }
 
 }  // namespace

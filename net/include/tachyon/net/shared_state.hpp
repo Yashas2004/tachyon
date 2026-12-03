@@ -1,8 +1,8 @@
 #pragma once
 
-// The only mutable state the gateway and publisher threads share outside
-// the pipeline's rings: two arrays of flags, each written by one thread
-// and read by the other.
+// The only mutable state the gateway and publisher share outside the
+// pipeline's rings: two arrays of flags, each written by one side and read
+// by the other.
 //
 //   slot_released[slot]       publisher stores true (release) once it has
 //                             closed the slot's fd after SessionClose; the
@@ -22,6 +22,13 @@
 // its own write. The acquire/release pairs make everything the publisher
 // did before freeing (closing the fd, clearing its routing entry) visible
 // to the gateway before it reuses the slot or number.
+//
+// In the server both sides run on the one I/O thread (io_loop.hpp), so the
+// acquire/release pairs order nothing there; they cost a plain mov on x86,
+// on a path taken only at connect and disconnect. The flags stay atomic
+// because tests watch them from other threads while the server runs
+// (net_publisher_test reads number_available), and because they keep the
+// gateway and publisher correct in any composition.
 //
 // Touched only on connect and disconnect, never per message, so the flags
 // are packed together without padding.

@@ -579,11 +579,10 @@ TEST(AllocationTest, ServerAllocatesNothingForAWholeSession) {
     const std::vector<std::byte> requests = session_bytes(commands);
 
     net::ServerConfig config;
-    const std::vector<int> cpus = pick_cpus(3);
-    if (cpus.size() == 3) {
-        config.gateway_cpu = cpus[0];
+    const std::vector<int> cpus = pick_cpus(2);
+    if (cpus.size() == 2) {
+        config.io_cpu = cpus[0];
         config.book_cpu = cpus[1];
-        config.publisher_cpu = cpus[2];
     }
     net::Server server(config);
     ASSERT_TRUE(server.start());

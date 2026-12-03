@@ -1,24 +1,26 @@
 #pragma once
 
-// The execution report publisher: the pipeline's message handler behind
-// TCP (MessageHandler, HasBatchEnd and HasIdle in pipeline.hpp). It runs on
-// the pipeline's publisher thread and owns the write side of every session.
+// The execution report publisher: the write side of the server's I/O thread
+// (io_loop.hpp), a MessageHandler with HasBatchEnd and HasIdle
+// (pipeline.hpp). It owns the write side of every session.
 //
 // For each book event it encodes the protocol's report(s) into the owning
 // session's pre-allocated send buffer (a fill produces two: one to the
 // taker's session and one to the maker's), and at the end of each popped
-// batch it writes every session with pending bytes, non-blocking: one
-// send() per session per batch rather than one per report. Bytes the kernel
+// batch (each I/O loop iteration that drained events) it writes every
+// session with pending bytes, non-blocking: one send() per session per
+// batch rather than one per report. Bytes the kernel
 // would not take stay buffered and are retried, from on_idle() when no new
 // messages arrive.
 //
 // Slow consumers are disconnected. If a report does not fit in a session's
 // send buffer even after a flush, the client is reading too slowly; the
 // publisher drops that session (shutdown(), so the gateway sees EOF and
-// closes it in-band) instead of waiting. Waiting would block this thread,
-// so every other session's reports, and then the engine behind it (the
-// event ring fills, the book stalls): one slow reader would stall the
-// market. Exchanges disconnect slow consumers for the same reason.
+// closes it in-band) instead of waiting. Waiting would block the I/O
+// thread, so every other session's reports and reads, and then the engine
+// behind it (the event ring fills, the book stalls): one slow reader would
+// stall the market. Exchanges disconnect slow consumers for the same
+// reason.
 //
 // Session lifecycle arrives in-band (control.hpp). SessionOpen hands over
 // the socket and gets a LogonAck. SessionClose: the publisher sends what it

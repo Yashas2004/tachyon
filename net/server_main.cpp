@@ -1,13 +1,13 @@
 // tachyon_server: the order entry server (net/include/tachyon/net/server.hpp).
 //
 //   tachyon_server [--port P] [--any-address] [--sessions N] [--max-orders N]
-//                  [--pin | --cpus G,B,P]
+//                  [--pin | --cpus IO,BOOK]
 //
 // Prints "listening on port P" once it accepts connections, runs until
 // SIGINT or SIGTERM, then drains, joins and prints its counters.
 //
-// --pin picks three CPUs on distinct physical cores; --cpus names them
-// (gateway, book, publisher). Unpinned by default.
+// --pin picks two CPUs on distinct physical cores; --cpus names them (the
+// I/O thread's, then the book's). Unpinned by default.
 
 #include "tachyon/cpu.hpp"
 #include "tachyon/net/server.hpp"
@@ -26,7 +26,7 @@ namespace {
 int usage(const char* program) {
     std::fprintf(stderr,
                  "usage: %s [--port P] [--any-address] [--sessions N] [--max-orders N] "
-                 "[--pin | --cpus G,B,P]\n",
+                 "[--pin | --cpus IO,BOOK]\n",
                  program);
     return 2;
 }
@@ -35,6 +35,7 @@ void print_stats(const tachyon::net::Server& server) {
     const tachyon::net::GatewayStats& g = server.gateway_stats();
     const tachyon::net::PublisherStats& p = server.publisher_stats();
     const tachyon::PipelineStats& s = server.pipeline_stats();
+    const tachyon::net::IoLoopStats& io = server.io_stats();
     std::printf("gateway   accepted %" PRIu64 ", logons %" PRIu64 ", refused (slot %" PRIu64
                 ", number %" PRIu64 ")\n",
                 g.accepted, g.logons, g.refused_no_slot, g.refused_no_number);
@@ -59,9 +60,12 @@ void print_stats(const tachyon::net::Server& server) {
         }
     }
     std::printf("\n");
-    std::printf("book      commands %" PRIu64 ", events %" PRIu64 ", cmd ring full spins %" PRIu64
+    std::printf("book      commands %" PRIu64 ", events %" PRIu64 ", event ring full spins %" PRIu64
                 "\n",
-                s.commands, s.events, s.cmd_ring_full_spins);
+                s.commands, s.events, s.event_ring_full_spins);
+    std::printf("io loop   iterations %" PRIu64 " (idle %" PRIu64 "), events drained %" PRIu64
+                ", commands pushed %" PRIu64 ", held for ring room %" PRIu64 "\n",
+                io.iterations, io.idle_iterations, io.events, io.commands, io.held);
     std::printf("publisher reports %" PRIu64 " (dropped %" PRIu64 "), %" PRIu64 " bytes in %" PRIu64
                 " sends, %" PRIu64 " would-block\n",
                 p.reports, p.dropped, p.bytes_sent, p.sends, p.would_block);
@@ -89,28 +93,26 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--pin") == 0) {
             pin = true;
         } else if (std::strcmp(argv[i], "--cpus") == 0 && has_value) {
-            int g = -1;
-            int b = -1;
-            int p = -1;
-            if (std::sscanf(argv[++i], "%d,%d,%d", &g, &b, &p) != 3) {
+            int io = -1;
+            int book = -1;
+            if (std::sscanf(argv[++i], "%d,%d", &io, &book) != 2) {
                 return usage(argv[0]);
             }
-            cpus = {g, b, p};
+            cpus = {io, book};
         } else {
             return usage(argv[0]);
         }
     }
     if (pin && cpus.empty()) {
-        cpus = tachyon::pick_cpus(3);
-        if (cpus.size() < 3) {
-            std::fprintf(stderr, "--pin: fewer than 3 CPUs available\n");
+        cpus = tachyon::pick_cpus(2);
+        if (cpus.size() < 2) {
+            std::fprintf(stderr, "--pin: fewer than 2 CPUs available\n");
             return 1;
         }
     }
     if (!cpus.empty()) {
-        config.gateway_cpu = cpus[0];
+        config.io_cpu = cpus[0];
         config.book_cpu = cpus[1];
-        config.publisher_cpu = cpus[2];
     }
 
     // Block SIGINT and SIGTERM before any thread exists, so every thread
