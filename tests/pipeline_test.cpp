@@ -133,6 +133,154 @@ TEST(RingSinkTest, BatchLargerThanTheRingGoesThroughInPieces) {
     }
 }
 
+// ---- ShardedBookStage, single-threaded ----
+//
+// The rings are filled before run(), Shutdown included, and the book stage
+// runs on the test thread: it visits the rings in a fixed order, so the
+// interleaving is deterministic.
+
+constexpr unsigned kShardShift = 40;
+
+constexpr OrderId shard_id(std::uint64_t shard, std::uint64_t n) {
+    return (shard << kShardShift) | n;
+}
+
+template <typename Stage>
+void push_all(Stage& stage, std::size_t shard, const std::vector<Command>& commands) {
+    for (const Command& command : commands) {
+        ASSERT_TRUE(stage.commands(shard).try_push(command));
+    }
+    ASSERT_TRUE(stage.commands(shard).try_push(Command::shutdown()));
+}
+
+TEST(ShardedBookStageTest, RoutesEachEventToItsOwnerAndCopiesMakerFills) {
+    ShardedBookStage<64, 64> stage(kBook, 2, ShardRouting::make(2, kShardShift));
+    // Shard 0 rests two sells; shard 1's buy takes both.
+    push_all(stage, 0,
+             {Command::add_limit(shard_id(0, 1), Side::Sell, 150, 5),
+              Command::add_limit(shard_id(0, 2), Side::Sell, 151, 5)});
+    push_all(stage, 1, {Command::add_limit(shard_id(1, 1), Side::Buy, 151, 8)});
+    ShardedStats stats;
+    stage.run(0, stats);
+
+    const std::vector<Outbound> maker = drain(stage.events(0));
+    ASSERT_EQ(maker.size(), 5U);
+    EXPECT_EQ(maker[0].event, Event::accepted(shard_id(0, 1), Side::Sell, 150, 5));
+    EXPECT_TRUE(maker[0].last_of_command());
+    EXPECT_EQ(maker[1].event, Event::accepted(shard_id(0, 2), Side::Sell, 151, 5));
+    EXPECT_TRUE(maker[1].last_of_command());
+    // The taker's fills, copied for the maker's shard: same event and seq,
+    // no command boundary (the command is shard 1's).
+    EXPECT_EQ(maker[2].event, Event::fill(shard_id(1, 1), shard_id(0, 1), Side::Buy, 150, 5));
+    EXPECT_EQ(maker[3].event, Event::fill(shard_id(1, 1), shard_id(0, 2), Side::Buy, 151, 3));
+    EXPECT_EQ(maker[2].seq, 2U);
+    EXPECT_EQ(maker[2].flags, 0U);
+    EXPECT_EQ(maker[3].flags, 0U);
+    EXPECT_TRUE(maker[4].end_of_stream());
+
+    const std::vector<Outbound> taker = drain(stage.events(1));
+    ASSERT_EQ(taker.size(), 4U);
+    EXPECT_EQ(taker[0].event, Event::accepted(shard_id(1, 1), Side::Buy, 151, 8));
+    EXPECT_FALSE(taker[0].last_of_command());
+    EXPECT_EQ(taker[1].event, maker[2].event);
+    EXPECT_FALSE(taker[1].last_of_command());
+    EXPECT_EQ(taker[2].event, maker[3].event);
+    EXPECT_TRUE(taker[2].last_of_command());
+    EXPECT_TRUE(taker[3].end_of_stream());
+
+    EXPECT_EQ(stats.cross_shard_copies, 2U);
+    EXPECT_EQ(stats.book.events, 5U);
+    EXPECT_EQ(stats.commands[0], 2U);
+    EXPECT_EQ(stats.commands[1], 1U);
+}
+
+TEST(ShardedBookStageTest, OneShardIsTheSameStreamAsBookStage) {
+    const std::vector<Command> commands = {
+        Command::add_limit(1, Side::Sell, 150, 5), Command::add_limit(2, Side::Sell, 151, 5),
+        Command::passthrough(7, 8, 9),          Command::add_limit(3, Side::Buy, 151, 8),
+        Command::reduce(2, 1),                  Command::add_market(4, Side::Buy, 9),
+        Command::cancel(99),                    Command::add_limit(5, Side::Buy, 140, 3),
+        Command::cancel(5)};
+    BookStage<64, 64> single(kBook);
+    for (const Command& command : commands) {
+        ASSERT_TRUE(single.commands().try_push(command));
+    }
+    ASSERT_TRUE(single.commands().try_push(Command::shutdown()));
+    PipelineStats single_stats;
+    single.run(0, single_stats);
+    const std::vector<Outbound> want = drain(single.events());
+
+    ShardedBookStage<64, 64> sharded(kBook, 1, ShardRouting::make(1, kShardShift));
+    push_all(sharded, 0, commands);
+    ShardedStats stats;
+    sharded.run(0, stats);
+    const std::vector<Outbound> got = drain(sharded.events(0));
+
+    ASSERT_EQ(got.size(), want.size());
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        EXPECT_EQ(got[i].event, want[i].event) << "message " << i;
+        EXPECT_EQ(got[i].seq, want[i].seq) << "message " << i;
+        EXPECT_EQ(got[i].flags, want[i].flags) << "message " << i;
+        EXPECT_EQ(got[i].command_type, want[i].command_type) << "message " << i;
+    }
+    EXPECT_EQ(stats.cross_shard_copies, 0U);
+    EXPECT_EQ(stats.book.commands, single_stats.commands);
+    EXPECT_EQ(stats.book.events, single_stats.events);
+}
+
+TEST(ShardedBookStageTest, RoundRobinBoundsAQuietShardsWait) {
+    // Shard 0 floods (1000 commands queued), shard 1 has 100. Every command
+    // is a cancel of an unknown id: one Rejected each, carrying its seq,
+    // which is the order the book applied them in.
+    constexpr std::size_t kFlood = 1000;
+    constexpr std::size_t kQuiet = 100;
+    ShardedBookStage<2048, 4096> stage(kBook, 2, ShardRouting::make(2, kShardShift));
+    std::vector<Command> flood;
+    std::vector<Command> quiet;
+    for (std::uint64_t i = 0; i < kFlood; ++i) {
+        flood.push_back(Command::cancel(shard_id(0, i + 1)));
+    }
+    for (std::uint64_t i = 0; i < kQuiet; ++i) {
+        quiet.push_back(Command::cancel(shard_id(1, i + 1)));
+    }
+    push_all(stage, 0, flood);
+    push_all(stage, 1, quiet);
+    ShardedStats stats;
+    stage.run(0, stats);
+
+    std::vector<Seq> flood_seqs;
+    for (const Outbound& m : drain(stage.events(0))) {
+        if (m.last_of_command()) {
+            flood_seqs.push_back(m.seq);
+        }
+    }
+    std::vector<Seq> quiet_seqs;
+    for (const Outbound& m : drain(stage.events(1))) {
+        if (m.last_of_command()) {
+            quiet_seqs.push_back(m.seq);
+        }
+    }
+    ASSERT_EQ(flood_seqs.size(), kFlood);
+    ASSERT_EQ(quiet_seqs.size(), kQuiet);
+    // The quiet shard's j-th command waits for at most one batch (64) of
+    // the flood per visit it needs: ceil((j + 1) / 64) visits.
+    for (std::size_t j = 0; j < kQuiet; ++j) {
+        std::size_t flood_before = 0;
+        while (flood_before < flood_seqs.size() && flood_seqs[flood_before] < quiet_seqs[j]) {
+            ++flood_before;
+        }
+        const std::size_t visits = j / ShardedBookStage<>::kBatch + 1;
+        EXPECT_LE(flood_before, visits * ShardedBookStage<>::kBatch) << "quiet command " << j;
+    }
+}
+
+TEST(ShardedBookStageTest, ShardCountMustBeAPowerOfTwoMatchingTheRouting) {
+    EXPECT_THROW((void)ShardRouting::make(3, kShardShift), std::invalid_argument);
+    EXPECT_THROW((void)ShardRouting::make(16, kShardShift), std::invalid_argument);
+    EXPECT_THROW((ShardedBookStage<64, 64>(kBook, 2, ShardRouting::make(4, kShardShift))),
+                 std::invalid_argument);
+}
+
 TEST(PipelineTest, CarriesACommandThroughAllThreeStages) {
     const std::vector<Command> commands = {
         Command::add_limit(1, Side::Sell, 150, 10),

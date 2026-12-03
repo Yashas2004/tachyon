@@ -438,6 +438,179 @@ TEST(DuplexEquivalence, SlowConsumerStallsTheBookWithoutLoss) {
     EXPECT_GT(result.held, 0U);
 }
 
+// ---- Sharded: N I/O stages around one book ----
+//
+// The stream is split over N shards by order id (id % N, written into the
+// id's high bits, so a given order is always one shard's). The book
+// interleaves the shards round-robin, so the order it applied commands in
+// is only known afterwards: every command's owner shard receives exactly
+// one kLastOfCommand message, carrying the command's seq. check_sharded()
+// rebuilds the global order from those, replays a single-threaded book in
+// that order, and requires each shard's stream to be exactly that book's
+// events filtered to "my command's event, or a fill of my resting order",
+// with one command boundary per command, on its owner.
+
+constexpr unsigned kShardShift = 40;
+
+std::vector<Command> split_into_shards(const std::vector<Command>& commands, std::size_t shards) {
+    std::vector<Command> out = commands;
+    for (Command& command : out) {
+        command.id |= static_cast<OrderId>(command.id % shards) << kShardShift;
+    }
+    return out;
+}
+
+struct ShardedResult {
+    std::vector<std::vector<Outbound>> messages;  // per shard
+    std::vector<std::vector<Command>> commands;   // per shard, as sent
+    ShardedStats stats;
+    std::uint64_t held = 0;
+};
+
+template <std::size_t CommandCapacity, std::size_t EventCapacity>
+ShardedResult run_sharded(std::size_t shards, const std::vector<Command>& commands,
+                          std::size_t expected_events) {
+    const ShardRouting routing = ShardRouting::make(shards, kShardShift);
+    ShardedResult result;
+    result.commands.resize(shards);
+    for (const Command& command : commands) {
+        result.commands[routing.shard_of(command.id)].push_back(command);
+    }
+    std::vector<ReplayIo> ios(shards);
+    std::vector<ReplayIo*> pointers;
+    for (std::size_t s = 0; s < shards; ++s) {
+        ReplayIo& io = ios[s];
+        io.commands = result.commands[s];
+        // Fills can be copied to a second shard, so each shard may see up to
+        // twice the events; reserved so the run does not allocate.
+        io.messages.reserve(2 * expected_events + 1);
+        pointers.push_back(&io);
+    }
+    ShardedConfig config;
+    config.book = BookConfig{kMinPrice, kMaxPrice, kMaxOrders};
+    config.routing = routing;
+    ShardedPipeline<ReplayIo, CommandCapacity, EventCapacity> pipeline(config, pointers);
+    EXPECT_TRUE(pipeline.start());
+    pipeline.go();
+    pipeline.join();
+    result.stats = pipeline.stats();
+    for (ReplayIo& io : ios) {
+        result.held += io.held;
+        result.messages.push_back(std::move(io.messages));
+    }
+    return result;
+}
+
+std::string check_sharded(const ShardedResult& run) {
+    const std::size_t shards = run.messages.size();
+    const ShardRouting routing = ShardRouting::make(shards, kShardShift);
+    // 1. Each shard's command boundaries, in its own order, give each of
+    //    its commands the seq the book applied it at.
+    std::vector<std::pair<Seq, Command>> applied;
+    for (std::size_t s = 0; s < shards; ++s) {
+        const std::vector<Outbound>& messages = run.messages[s];
+        if (messages.empty() || !messages.back().end_of_stream()) {
+            return "shard " + std::to_string(s) + " has no end marker last";
+        }
+        std::size_t next = 0;
+        for (std::size_t i = 0; i + 1 < messages.size(); ++i) {
+            if (!messages[i].last_of_command()) {
+                continue;
+            }
+            if (next == run.commands[s].size()) {
+                return "shard " + std::to_string(s) + ": more command boundaries than commands";
+            }
+            applied.emplace_back(messages[i].seq, run.commands[s][next++]);
+        }
+        if (next != run.commands[s].size()) {
+            return "shard " + std::to_string(s) + ": " + std::to_string(next) + " boundaries for " +
+                   std::to_string(run.commands[s].size()) + " commands";
+        }
+    }
+    std::sort(applied.begin(), applied.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (std::size_t i = 0; i < applied.size(); ++i) {
+        if (applied[i].first != static_cast<Seq>(i)) {
+            return "seqs are not 0..n-1 (index " + std::to_string(i) + ")";
+        }
+    }
+    // 2. The single-threaded book in that order, filtered per shard.
+    std::vector<Command> order;
+    order.reserve(applied.size());
+    for (const auto& [seq, command] : applied) {
+        order.push_back(command);
+    }
+    const Expected reference = replay(order);
+    std::vector<std::vector<Outbound>> want(shards);
+    std::size_t event = 0;
+    for (std::size_t c = 0; c < order.size(); ++c) {
+        const std::size_t owner = routing.shard_of(order[c].id);
+        const std::size_t end = event + reference.events_per_command[c];
+        for (; event < end; ++event) {
+            const Event& e = reference.events[event];
+            Outbound message;
+            message.event = e;
+            message.seq = static_cast<Seq>(c);
+            message.command_type = order[c].type;
+            if (routing.shard_of(e.order_id) != owner) {
+                return "command " + std::to_string(c) + " has an event for another order";
+            }
+            want[owner].push_back(message);
+            if (e.type == EventType::Fill && routing.shard_of(e.maker_id) != owner) {
+                want[routing.shard_of(e.maker_id)].push_back(message);
+            }
+        }
+        want[owner].back().flags = Outbound::kLastOfCommand;
+    }
+    // 3. Message for message.
+    for (std::size_t s = 0; s < shards; ++s) {
+        const std::vector<Outbound>& got = run.messages[s];
+        if (got.size() != want[s].size() + 1) {
+            return "shard " + std::to_string(s) + ": " + std::to_string(got.size() - 1) +
+                   " messages, expected " + std::to_string(want[s].size());
+        }
+        for (std::size_t i = 0; i < want[s].size(); ++i) {
+            const Outbound& g = got[i];
+            const Outbound& w = want[s][i];
+            if (!(g.event == w.event) || g.seq != w.seq || g.flags != w.flags ||
+                g.command_type != w.command_type) {
+                return "shard " + std::to_string(s) + " message " + std::to_string(i) +
+                       " differs from the reference";
+            }
+        }
+    }
+    return "";
+}
+
+TEST(ShardedEquivalence, MatchesASingleThreadedBookWithOneTwoAndFourShards) {
+    for (const std::size_t shards : {1U, 2U, 4U}) {
+        const std::vector<Command> commands = split_into_shards(expected().commands, shards);
+        const ShardedResult run =
+            run_sharded<4096, 16384>(shards, commands, expected().events.size());
+        EXPECT_EQ(check_sharded(run), "") << shards << " shards";
+        if (shards > 1) {
+            EXPECT_GT(run.stats.cross_shard_copies, 0U) << "makers and takers on different shards";
+        }
+    }
+}
+
+TEST(ShardedEquivalence, TinyRingsAndCrossShardSweepsWithoutDeadlock) {
+    // 16-slot rings, sweeps of 101 events whose makers sit on every shard:
+    // the book keeps finding event rings full (with events for two shards
+    // per command), the I/O stages keep finding command rings full.
+    for (const std::size_t shards : {2U, 4U}) {
+        const std::vector<Command> sweeps = split_into_shards(sweep_expected().commands, shards);
+        const ShardedResult sweep = run_sharded<16, 16>(shards, sweeps, sweep_expected().events.size());
+        EXPECT_EQ(check_sharded(sweep), "") << shards << " shards, sweeps";
+        EXPECT_GT(sweep.stats.book.event_ring_full_spins, 0U);
+        EXPECT_GT(sweep.held, 0U);
+
+        const std::vector<Command> mixed = split_into_shards(expected().commands, shards);
+        const ShardedResult run = run_sharded<16, 16>(shards, mixed, expected().events.size());
+        EXPECT_EQ(check_sharded(run), "") << shards << " shards, mixed";
+    }
+}
+
 TEST(PipelineEquivalence, SeqWrapsAroundUint32) {
     // Start 1000 commands below the top of the range, so the seq wraps
     // early in the run; check() compares seqs only via seq_distance.
