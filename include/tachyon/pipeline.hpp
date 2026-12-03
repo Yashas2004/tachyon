@@ -340,6 +340,52 @@ private:
     std::array<Outbound, kStage> stage_{};
 };
 
+// The start gate shared by a pipeline's stage threads. Each thread names
+// and pins itself, checks in, then spins until the gate opens, so thread
+// creation and pinning (allocation and system calls) happen before go() and
+// never during the run.
+class StageGate {
+public:
+    // Runs on a stage thread: setup, check in, wait for open(), then body().
+    template <typename Body>
+    void run(const char* name, int cpu, Body body) noexcept {
+        // A failed name only costs readability in a profile; ignored.
+        (void)name_current_thread(name);
+        if (cpu >= 0 && !pin_current_thread(cpu)) {
+            pin_failures_.fetch_add(1, std::memory_order_relaxed);
+        }
+        ready_.fetch_add(1, std::memory_order_release);
+        // The gate is a short spin (start() to go()); cpu_relax() keeps it
+        // from starving a sibling hyperthread.
+        while (!go_.load(std::memory_order_acquire)) {
+            cpu_relax();
+        }
+        body();
+    }
+
+    // Waits until `count` threads have checked in. True if every requested
+    // pin succeeded.
+    bool wait_ready(int count) {
+        // acquire: pairs with each stage's release increment, so the pin
+        // results they stored before it are visible below.
+        while (ready_.load(std::memory_order_acquire) < count) {
+            std::this_thread::yield();
+        }
+        return pin_failures_.load(std::memory_order_relaxed) == 0;
+    }
+
+    void open() noexcept {
+        // release: everything the caller did before go() (filling a source,
+        // arming a counter) happens-before the stages' first steps.
+        go_.store(true, std::memory_order_release);
+    }
+
+private:
+    std::atomic<int> ready_{0};
+    std::atomic<int> pin_failures_{0};
+    std::atomic<bool> go_{false};
+};
+
 // Ring sizes, by default:
 //   Commands: 4096 x 32 B = 128 KiB. The book drains commands faster than a
 //     gateway produces them in normal running, so this ring only fills when
@@ -354,33 +400,132 @@ private:
 // BatchPop: the book stage drains up to kBatch commands per pop (one head_
 //     store per batch, see SpscRing::try_pop_batch); false pops one at a
 //     time, for comparison in the benchmark.
-template <CommandSource Source, MessageHandler Handler, std::size_t CommandCapacity = 4096,
-          std::size_t EventCapacity = 16384, bool BatchPop = true>
-class Pipeline {
+//
+// BookStage is the middle of every pipeline: the two rings, the book with
+// its RingSink, and the loop the book thread runs. Pipeline (three threads)
+// and DuplexPipeline (two) differ only in who produces commands and who
+// consumes events.
+template <std::size_t CommandCapacity = 4096, std::size_t EventCapacity = 16384,
+          bool BatchPop = true>
+class BookStage {
 public:
     using CommandRing = SpscRing<Command, CommandCapacity>;
     using EventRing = SpscRing<Outbound, EventCapacity>;
     using Sink = RingSink<EventCapacity>;
     using Book = OrderBook<Sink>;
 
-    // Most commands or events taken from a ring in one pop.
+    // Most commands taken from the command ring in one pop.
     static constexpr std::size_t kBatch = 64;
+
+    // Allocates the rings and the book. Throws std::invalid_argument for a
+    // bad config (as OrderBook does).
+    explicit BookStage(const BookConfig& config)
+        : commands_(std::make_unique<CommandRing>()),
+          events_(std::make_unique<EventRing>()),
+          sink_(*events_),
+          book_(std::make_unique<Book>(config, sink_)) {}
+
+    BookStage(const BookStage&) = delete;
+    BookStage& operator=(const BookStage&) = delete;
+    BookStage(BookStage&&) = delete;
+    BookStage& operator=(BookStage&&) = delete;
+    ~BookStage() = default;
+
+    [[nodiscard]] CommandRing& commands() noexcept { return *commands_; }
+    [[nodiscard]] EventRing& events() noexcept { return *events_; }
+    // For inspection before the run starts or after it ends only: during
+    // the run it belongs to the book thread.
+    [[nodiscard]] const Book& book() const noexcept { return *book_; }
+
+    // A probe of the command ring, for a source that applies backpressure.
+    [[nodiscard]] BacklogProbe probe() const noexcept {
+        return BacklogProbe(commands_->produced(), commands_->consumed(), CommandCapacity);
+    }
+
+    // The book thread: applies commands until Shutdown, pushing every event,
+    // then pushes the end marker and fills in the book's fields of `stats`.
+    void run(Seq first_seq, PipelineStats& stats) noexcept {
+        // Locals, not members, inside the loop: see Pipeline's "Stage-local
+        // state".
+        CommandRing& commands = *commands_;
+        Book& book = *book_;
+        Sink& sink = sink_;
+        std::array<Command, kBatch> batch;
+        Seq seq = first_seq;
+        std::uint64_t applied = 0;
+        std::uint64_t passed = 0;
+        while (true) {
+            std::size_t n = 0;
+            if constexpr (BatchPop) {
+                n = commands.try_pop_batch(batch);
+            } else if (commands.try_pop(batch[0])) {
+                n = 1;
+            }
+            if (n == 0) {
+                // Nothing to do: the book only ever waits for the gateway.
+                // PAUSE adds up to ~40 ns before noticing new work, in return
+                // for not hammering the ring's tail line while the gateway
+                // writes it.
+                cpu_relax();
+                continue;
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                const Command& command = batch[i];
+                if (command.type == CommandType::Shutdown) {
+                    // The gateway sends nothing after Shutdown, so it is the
+                    // last command in this batch.
+                    sink.end_of_stream(seq);
+                    stats.commands = applied;
+                    stats.passthroughs = passed;
+                    stats.events = sink.events();
+                    stats.event_ring_full_spins = sink.full_spins();
+                    return;
+                }
+                if (command.type == CommandType::Passthrough) {
+                    sink.passthrough(seq, command);
+                    ++seq;
+                    ++passed;
+                    continue;
+                }
+                sink.begin_command(seq, command.ingress_ns, command.type);
+                (void)apply(book, command);
+                sink.end_command();
+                ++seq;  // wraps by design (see Seq)
+                ++applied;
+            }
+            // One commit for the whole batch (see RingSink).
+            sink.flush();
+        }
+    }
+
+private:
+    std::unique_ptr<CommandRing> commands_;
+    std::unique_ptr<EventRing> events_;
+    Sink sink_;  // used only by the book thread; on cache lines of its own
+    std::unique_ptr<Book> book_;
+};
+
+template <CommandSource Source, MessageHandler Handler, std::size_t CommandCapacity = 4096,
+          std::size_t EventCapacity = 16384, bool BatchPop = true>
+class Pipeline {
+public:
+    using Stage = BookStage<CommandCapacity, EventCapacity, BatchPop>;
+    using CommandRing = typename Stage::CommandRing;
+    using EventRing = typename Stage::EventRing;
+    using Sink = typename Stage::Sink;
+    using Book = typename Stage::Book;
+
+    // Most commands or events taken from a ring in one pop.
+    static constexpr std::size_t kBatch = Stage::kBatch;
 
     // Allocates the rings and the book. Throws std::invalid_argument for a
     // bad config (as OrderBook does): construction is setup, not hot path.
     // The source and handler are used by reference from the stage threads,
     // and must outlive join().
     Pipeline(const PipelineConfig& config, Source& source, Handler& handler)
-        : config_(checked(config)),
-          source_(source),
-          handler_(handler),
-          commands_(std::make_unique<CommandRing>()),
-          events_(std::make_unique<EventRing>()),
-          sink_(*events_),
-          book_(std::make_unique<Book>(config.book, sink_)) {
+        : config_(checked(config)), source_(source), handler_(handler), stage_(config.book) {
         if constexpr (AcceptsBacklogProbe<Source>) {
-            source_.attach(
-                BacklogProbe(commands_->produced(), commands_->consumed(), CommandCapacity));
+            source_.attach(stage_.probe());
         }
     }
 
@@ -409,27 +554,21 @@ public:
         // Calibrates the stamping clock (once per process) before any
         // thread can stamp.
         LatencyClock::init();
-        threads_[0] = std::thread(
-            [this] { stage(kGatewayThreadName, config_.gateway_cpu, [this] { run_gateway(); }); });
-        threads_[1] = std::thread(
-            [this] { stage(kBookThreadName, config_.book_cpu, [this] { run_book(); }); });
-        threads_[2] = std::thread([this] {
-            stage(kPublisherThreadName, config_.publisher_cpu, [this] { run_publisher(); });
+        threads_[0] = std::thread([this] {
+            gate_.run(kGatewayThreadName, config_.gateway_cpu, [this] { run_gateway(); });
         });
-        // acquire: pairs with each stage's release increment, so the pin
-        // results they stored before it are visible below.
-        while (ready_.load(std::memory_order_acquire) < 3) {
-            std::this_thread::yield();
-        }
-        return pin_failures_.load(std::memory_order_relaxed) == 0;
+        threads_[1] = std::thread([this] {
+            gate_.run(kBookThreadName, config_.book_cpu,
+                      [this] { stage_.run(config_.first_seq, stats_); });
+        });
+        threads_[2] = std::thread([this] {
+            gate_.run(kPublisherThreadName, config_.publisher_cpu, [this] { run_publisher(); });
+        });
+        return gate_.wait_ready(3);
     }
 
     // Opens the start gate: the gateway starts pulling from the source.
-    void go() noexcept {
-        // release: everything the caller did before go() (filling a source,
-        // arming a counter) happens-before the stages' first steps.
-        go_.store(true, std::memory_order_release);
-    }
+    void go() noexcept { gate_.open(); }
 
     // Waits for the stream to drain: the source ran dry, Shutdown went
     // through the book, and the publisher delivered the end marker.
@@ -444,7 +583,7 @@ public:
     [[nodiscard]] const PipelineStats& stats() const noexcept { return stats_; }
     // The book, for inspection before go() or after join() only: during the
     // run it belongs to the book thread.
-    [[nodiscard]] const Book& book() const noexcept { return *book_; }
+    [[nodiscard]] const Book& book() const noexcept { return stage_.book(); }
 
 private:
     static PipelineConfig checked(const PipelineConfig& config) {
@@ -452,22 +591,6 @@ private:
             throw std::invalid_argument("PipelineConfig: stamp_every must be 0 or a power of two");
         }
         return config;
-    }
-
-    template <typename Body>
-    void stage(const char* name, int cpu, Body body) noexcept {
-        // A failed name only costs readability in a profile; ignored.
-        (void)name_current_thread(name);
-        if (cpu >= 0 && !pin_current_thread(cpu)) {
-            pin_failures_.fetch_add(1, std::memory_order_relaxed);
-        }
-        ready_.fetch_add(1, std::memory_order_release);
-        // The gate is a short spin (start() to go()); cpu_relax() keeps it
-        // from starving a sibling hyperthread.
-        while (!go_.load(std::memory_order_acquire)) {
-            cpu_relax();
-        }
-        body();
     }
 
     void run_gateway() noexcept {
@@ -480,7 +603,7 @@ private:
         // Locals, not members, inside the loop: see "Stage-local state"
         // below.
         Source& source = source_;
-        CommandRing& commands = *commands_;
+        CommandRing& commands = stage_.commands();
         Command command;
         while (source.next(command)) {
             if (stamping && (count & mask) == 0 && command.ingress_ns == 0) {
@@ -503,60 +626,8 @@ private:
         stats_.cmd_ring_full_spins = full_spins;
     }
 
-    void run_book() noexcept {
-        CommandRing& commands = *commands_;
-        Book& book = *book_;
-        Sink& sink = sink_;
-        std::array<Command, kBatch> batch;
-        Seq seq = config_.first_seq;
-        std::uint64_t applied = 0;
-        std::uint64_t passed = 0;
-        while (true) {
-            std::size_t n = 0;
-            if constexpr (BatchPop) {
-                n = commands.try_pop_batch(batch);
-            } else if (commands.try_pop(batch[0])) {
-                n = 1;
-            }
-            if (n == 0) {
-                // Nothing to do: the book only ever waits for the gateway.
-                // PAUSE adds up to ~40 ns before noticing new work, in return
-                // for not hammering the ring's tail line while the gateway
-                // writes it.
-                cpu_relax();
-                continue;
-            }
-            for (std::size_t i = 0; i < n; ++i) {
-                const Command& command = batch[i];
-                if (command.type == CommandType::Shutdown) {
-                    // The gateway sends nothing after Shutdown, so it is the
-                    // last command in this batch.
-                    sink.end_of_stream(seq);
-                    stats_.commands = applied;
-                    stats_.passthroughs = passed;
-                    stats_.events = sink.events();
-                    stats_.event_ring_full_spins = sink.full_spins();
-                    return;
-                }
-                if (command.type == CommandType::Passthrough) {
-                    sink.passthrough(seq, command);
-                    ++seq;
-                    ++passed;
-                    continue;
-                }
-                sink.begin_command(seq, command.ingress_ns, command.type);
-                (void)apply(book, command);
-                sink.end_command();
-                ++seq;  // wraps by design (see Seq)
-                ++applied;
-            }
-            // One commit for the whole batch (see RingSink).
-            sink.flush();
-        }
-    }
-
     void run_publisher() noexcept {
-        EventRing& events = *events_;
+        EventRing& events = stage_.events();
         Handler& handler = handler_;
         std::array<Outbound, kBatch> batch;
         std::uint64_t delivered = 0;
@@ -602,14 +673,9 @@ private:
     PipelineConfig config_;
     Source& source_;
     Handler& handler_;
-    std::unique_ptr<CommandRing> commands_;
-    std::unique_ptr<EventRing> events_;
-    Sink sink_;  // used only by the book thread
-    std::unique_ptr<Book> book_;
+    Stage stage_;
     std::array<std::thread, 3> threads_;
-    std::atomic<int> ready_{0};
-    std::atomic<int> pin_failures_{0};
-    std::atomic<bool> go_{false};
+    StageGate gate_;
     bool started_ = false;
     bool joined_ = false;
     // Each field written by one stage, read after join() (see PipelineStats).
