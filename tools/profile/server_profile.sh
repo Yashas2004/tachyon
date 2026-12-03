@@ -9,7 +9,8 @@
 #   --connections N    load client connections [1]
 #   --rate R           commands/s, 0 = unpaced (saturation) [100000]
 #   --count C          commands to send [rate x 6 s, or 4M unpaced]
-#   --cpus G,B,P       server gateway, book, publisher CPUs [2,4,6]
+#   --cpus LIST        server CPUs, passed to its --cpus [2,4]: I/O and book
+#                      (servers before Phase 7: gateway, book, publisher)
 #   --client-cpu C     load client CPU [10]
 #   --warmup S         seconds before measuring [1]
 #   --duration S       seconds measured [3]
@@ -36,7 +37,7 @@ shift
 connections=1
 rate=100000
 count=""
-cpus=2,4,6
+cpus=2,4
 client_cpu=10
 warmup=1
 duration=3

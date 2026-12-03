@@ -33,6 +33,13 @@ All commands run from the repository root, after
 not committed.
 
 Kernel frames need `kernel.perf_event_paranoid=-1` and `kernel.kptr_restrict=0`.
+
+These SVGs were recorded in Phase 6, against the three-thread server (gateway,
+book and publisher threads on CPUs 2, 4 and 6). From Phase 7 on, the server
+has two threads (`tachyon-io` and `tachyon-book`, on CPUs 2 and 4 by
+default), so the same commands now profile that server. To regenerate the
+graphs exactly as committed, build the profile preset at the last Phase 6
+commit (`d336ab1`) and add `--cpus 2,4,6`.
 Run `tools/profile/kernel_access.sh on` to print the sudo commands that set
 them.
 

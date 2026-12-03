@@ -6,7 +6,8 @@
 #
 # Options:
 #   --threads        also write one SVG per thread (pipeline threads name
-#                    themselves tachyon-gw / -book / -pub)
+#                    themselves tachyon-gw / -book / -pub; the server's,
+#                    tachyon-io / -book)
 #   --freq HZ        sampling frequency (default 4999: odd, so it does not
 #                    lock step with periodic work)
 #   --user-only      sample user space only (:u)

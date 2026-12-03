@@ -48,14 +48,17 @@ SPECIFIC = [
      r"level_emptied|improves_best|crosses_best)_\[i\]$"),
     ("codec", r"write_message|read_message|stamp_header|encode|decode"),
     ("frame assembly", r"FrameAssembler"),
-    ("gateway logic", r"TcpGateway|handle_frame(_\[i\])?$|backpressure_allows_reading|poll_events"),
+    ("gateway logic",
+     r"TcpGateway|handle_frame(_\[i\])?$|backpressure_allows_reading|poll_events|take_writable"),
     ("publisher logic", r"ReportPublisher"),
     ("load client logic", r"LoadClient|send_due|handle_frames"),
-    ("command source", r"^next_\[i\]$|UnpacedSource|PacedSource|TcpGateway::next"),
-    ("message handler", r"on_message|LatencyHandler|on_batch_end|on_idle"),
+    ("command source", r"^(try_)?next_\[i\]$|UnpacedSource|PacedSource|TcpGateway::(try_)?next"),
+    ("message handler", r"on_message|LatencyHandler|on_batch_end|on_idle|on_writable"),
     # The stage loops themselves: polling an empty ring, spinning on a
-    # full one (only reached when nothing leafward matched).
-    ("stage loop (polling, spinning)", r"run_(gateway|book|publisher)"),
+    # full one (only reached when nothing leafward matched). The server's
+    # I/O thread runs IoLoop::run; both pipelines' book threads run
+    # BookStage::run (Pipeline::run_book before Phase 7).
+    ("stage loop (polling, spinning)", r"run_(gateway|book|publisher)|IoLoop::run|BookStage::run"),
     ("kernel: net rx (loopback delivery)",
      r"^(net_rx_action|__netif_receive_skb\w*|process_backlog|ip_rcv\w*|ip_local_deliver\w*|"
      r"tcp_v4_rcv|tcp_v4_do_rcv|tcp_rcv_established|tcp_data_queue|tcp_ack|sock_def_readable|"
