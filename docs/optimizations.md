@@ -1,4 +1,4 @@
-# Optimizations: Phases 7 and 7b
+# Optimizations: Phases 7, 7b and 8
 
 Phase 7 worked on bottlenecks 1–3 of [profiling.md](profiling.md#top-5-bottlenecks):
 
@@ -7,6 +7,10 @@ Phase 7 worked on bottlenecks 1–3 of [profiling.md](profiling.md#top-5-bottlen
 
 Phase 7b ([below](#phase-7b-sharded-io)) splits the sessions across N such
 I/O threads, which takes back Fix B's many-connection regression.
+
+Phase 8 ([below](#phase-8-tsc-calibration-against-clock_monotonic_raw))
+fixes the latency clock's calibration, which carried the host's clock
+slew into every TSC latency in this document.
 
 Bottlenecks 4 and 5 are left as [future work](#future-work), with their evidence.
 
@@ -459,9 +463,121 @@ sync through `adjtimex` ticks, measured at ~2.8% slower than
 50 ms windows, while the TSC tracks `CLOCK_MONOTONIC_RAW` to within 3e-5.
 The test now checks the TSC's rate against `CLOCK_MONOTONIC_RAW` to 1e-4,
 and against `steady_clock` only within the kernel's ±10% tick bound
-(commit `51fd065`). `TscClock` still calibrates against `steady_clock`;
-calibrating against `CLOCK_MONOTONIC_RAW` would remove the slew from its
-conversions, and is not done.
+(commit `51fd065`). `TscClock` still calibrated against `steady_clock`
+here; [Phase 8](#phase-8-tsc-calibration-against-clock_monotonic_raw)
+calibrates it against `CLOCK_MONOTONIC_RAW`.
+
+## Phase 8: TSC calibration against `CLOCK_MONOTONIC_RAW`
+
+### What changed
+
+- **The bug.** `TscClock::calibrate()` measured the TSC's rate against
+  `steady_clock` over 20 ms. `steady_clock` is `CLOCK_MONOTONIC`, which
+  this WSL2 guest's time sync slews by retuning the kernel tick
+  (`adjtimex`).
+  - Measured: the tick moved between 9716 and 9967 (10000 nominal) within
+    seconds, and a 20 ms calibration against `steady_clock` came out
+    5.3–8.3% off the raw rate.
+  - Every TSC latency was scaled by that process's error. Mostly it read
+    short.
+- **The fix** (commit `8d09a5e`). The rate is measured against
+  `CLOCK_MONOTONIC_RAW`, which nothing slews; it is accurate to ~4e-7. The
+  origin is still taken from `steady_clock`, so `LatencyClock`'s fallback
+  counts from the same zero.
+- **The log line** (commit `ba991bf`). Each process prints its own
+  calibration. `tachyon_server` prints it on stdout, `tachyon_loadclient`
+  on stderr, and the pipeline, SPSC and loopback benchmarks put it in
+  their benchmark context:
+
+  ```
+  latency clock: TSC 2.611211 ticks/ns; steady_clock ran at 0.96533 x CLOCK_MONOTONIC_RAW over the 20.0 ms calibration window
+  ```
+
+  Within one hour, that ratio took the values 0.918, 0.927, 0.965, 0.989
+  and 1.003.
+  - Under the old calibration, a TSC duration equalled the raw duration
+    times this ratio. So the line also converts a number measured with the
+    old clock, given the ratio of the process that measured it.
+
+### Effect (5 runs interleaved, median [range])
+
+HEAD (`699c725`) against the fix. Each server is paired with its own load
+client, since the client stamps the latencies.
+- **CPUs:** the server ran on 2, 6 and 4 (two I/O shards, then the book).
+- **Clients:** one connection used one client on CPU 10. 64 connections
+  used 2 clients of 32 connections each, on 10 and 14.
+
+| | HEAD | Fix | Beyond range |
+|---|---:|---:|---|
+| Pipeline p50 at 1M/s | 287 [269–289] ns | 297 [295–309] ns | yes, +3.5% |
+| Pipeline p99 at 1M/s | 17.8 [16.6–144] µs | 42.0 [28.8–110] µs | no |
+| Pipeline saturated (`steady_clock`-timed) | 40.9 [40.2–43.6] M/s | 40.0 [37.6–41.4] M/s | no |
+| 1 connection, 100K/s: p50 | 4.01 [3.94–4.06] µs | 4.29 [4.16–4.64] µs | **yes, +7%** |
+| 1 connection, 100K/s: p99 | 204 [133–214] µs | 220 [130–930] µs | no |
+| 1 connection, 300K/s: p50 | 3.46 [3.44–3.49] µs | 3.44 [3.44–3.46] µs | **no, unchanged** |
+| 1 connection, 300K/s: p99 | 96 [63–143] µs | 131 [103–195] µs | no |
+| 64 connections, 400K/s: p50 | 15.9 [11.9–17.1] µs | 15.6 [14.3–19.2] µs | no |
+| 64 connections, 400K/s: p99 | 680 [455–1073] µs | 528 [391–786] µs | no |
+
+**Only the ruler changed.** The server reads the clock only to stamp.
+
+**How large the slew was.** The pipeline bench paces 200 ms of work on the
+TSC clock and times it with `steady_clock`:
+- with HEAD's calibration it read 200.1 ms;
+- with the fix it read 193.8, 193.8, 193.8, 187.4 and 180.1 ms;
+- so `steady_clock` ran 3–10% slow during these runs.
+
+**These runs were noisier than Phase 7b's.** At 64 connections HEAD read
+15.9/680 µs at 400K/s, against Phase 7b's 10.8/189 µs.
+
+**What it means for the earlier numbers.**
+- Every TSC-stamped latency in this document and in the other docs was
+  measured with the old calibration. Each read short or long by the slew
+  of the process that measured it: typically a few percent, which is
+  within run-to-run noise except for tight p50s.
+- Rates that the load client measures (saturation commands/s) use the
+  same clock, with the same caveat.
+- The pipeline bench's throughput is timed by `steady_clock` itself. So it
+  carries its run's slew before and after this fix (see the open items
+  below).
+
+### Open
+
+- **1 connection, 300K/s: the p50 did not move** (3.46 → 3.44 µs). In the
+  same repetitions the pipeline bench measured `steady_clock` at ~0.966×
+  raw, which should have raised it ~3.5%.
+- **1 connection, 100K/s: the p50 moved +7%** (4.01 → 4.29 µs), about
+  twice the slew measured alongside it.
+- **Likely cause:** per-process calibration differences.
+  - Each load client calibrated once, over its own 20 ms window, and the
+    slew steps between ~0.92 and ~1.00 within minutes.
+  - A HEAD client whose window saw a ratio near 1.0 reads like the fix; one
+    that saw ~0.93 reads 7% short.
+  - Those runs did not record their calibration, so this is not settled.
+- **Now checkable** through the log line. Rerun the comparison with a
+  HEAD-calibration build that prints the same line. Each HEAD run's
+  latencies divided by its ratio should then match the fixed runs.
+- **The pipeline bench's throughput is timed by `steady_clock`.** Timing it
+  with `LatencyClock` would take the slew out of it as well. Its context
+  line records the ratio meanwhile.
+
+### Tests and mutation checks
+
+- `MeasuresDurationsInRawClockNanoseconds`: a TSC duration over 50 ms
+  matches `CLOCK_MONOTONIC_RAW` within 1e-4.
+  - Calibrating against `steady_clock` again fails it 10 runs of 10
+    (ratio 0.966).
+- `RecordsSteadyClockRateOverTheCalibrationWindow`: the recorded ratio
+  matches an independent measurement over a span that encloses the
+  window. They agree to ~5e-7; the tolerance is 1e-4, with a retry in case
+  a tick change lands in the extra millisecond.
+  - Recording 1.0 fails it 10 runs of 10, and so does recording the
+    inverse ratio.
+- `DescribesTheCalibrationOnOneCommaFreeLine`: the line is a single line
+  with no commas, so the scripts' CSV parsers skip it.
+- All of them, under 20 busy loops:
+  - 200 runs in fresh processes: 0 failures, 0 skips;
+  - 200 `--gtest_repeat` runs: 0 failures, 0 skips.
 
 ## Future work
 
