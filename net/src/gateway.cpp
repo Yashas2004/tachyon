@@ -60,6 +60,14 @@ TcpGateway::TcpGateway(const GatewayConfig& config, SharedSessionState& shared)
     }
     const int one = 1;
     (void)setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    // Before bind(): every socket in a reuseport group must set it.
+    if (config_.reuse_port &&
+        setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0) {
+        const int saved = errno;
+        close(listen_fd_);
+        errno = saved;
+        throw_errno("setsockopt(SO_REUSEPORT)");
+    }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(config_.port);

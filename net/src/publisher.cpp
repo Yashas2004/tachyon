@@ -233,6 +233,11 @@ void ReportPublisher::close_session(const Control& control) noexcept {
 }
 
 ReportPublisher::Session* ReportPublisher::route(std::uint16_t number) noexcept {
+    if (!owns(number)) {
+        // The other side of a cross-shard Fill: the shard that owns it gets
+        // its own copy and reports it. Not a drop.
+        return nullptr;
+    }
     const std::int32_t slot = slot_of_number_[number];
     if (slot == kNoSlot) {
         ++stats_.dropped;  // its session has closed; the order outlived it
@@ -377,6 +382,14 @@ void ReportPublisher::rest(OrderId id, Qty qty) noexcept {
 }
 
 void ReportPublisher::maker_filled(OrderId id, Qty qty) noexcept {
+    // With several I/O shards (server.hpp) the taker's shard sees the Fill
+    // too, but the maker may rest on another shard: that shard gets its own
+    // copy of the Fill and updates its shadow. Here a maker from outside
+    // this publisher's number range is simply not ours. Inside the range it
+    // must be in the shadow: it rested through this publisher.
+    if (!owns(number_of(id))) {
+        return;
+    }
     Order* order = shadow_ids_.find(id);
     assert(order != nullptr);
     if (order == nullptr) {

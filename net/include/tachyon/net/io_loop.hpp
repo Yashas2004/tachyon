@@ -91,6 +91,16 @@ struct IoLoopStats {
     std::uint64_t events = 0;           // messages drained, end marker included
     std::uint64_t commands = 0;         // pushed to the book (Shutdown excluded)
     std::uint64_t held = 0;             // commands that found the ring full
+
+    // Totals across shards (server.hpp): every counter is a plain sum.
+    IoLoopStats& operator+=(const IoLoopStats& other) noexcept {
+        iterations += other.iterations;
+        idle_iterations += other.idle_iterations;
+        events += other.events;
+        commands += other.commands;
+        held += other.held;
+        return *this;
+    }
 };
 
 template <MessageHandler Handler>

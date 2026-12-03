@@ -64,6 +64,11 @@ namespace tachyon::net {
 struct GatewayConfig {
     std::uint16_t port = 0;     // 0: an ephemeral port, see TcpGateway::port()
     bool loopback_only = true;  // bind 127.0.0.1 rather than every address
+    // Set SO_REUSEPORT so that several gateways (one per I/O shard, see
+    // server.hpp) can each listen on the same port; the kernel then spreads
+    // incoming connections across them. Off for a lone gateway, so no other
+    // socket can join its port.
+    bool reuse_port = false;
     std::size_t recv_buffer_bytes = 64 * 1024;
     // Command ring depth at which reading stops, and below which it
     // resumes. Defaults suit the server's 512-slot ring (server.hpp).
@@ -104,6 +109,33 @@ struct GatewayStats {
     // frames / (recv_calls - recv_empty); the sizes show its spread.
     static constexpr std::size_t kRecvSizeBuckets = 17;
     std::array<std::uint64_t, kRecvSizeBuckets> recv_size_log2{};
+
+    // Totals across shards (server.hpp): every counter is a plain sum.
+    GatewayStats& operator+=(const GatewayStats& other) noexcept {
+        accepted += other.accepted;
+        refused_no_slot += other.refused_no_slot;
+        refused_no_number += other.refused_no_number;
+        logons += other.logons;
+        frames += other.frames;
+        commands += other.commands;
+        gateway_rejects += other.gateway_rejects;
+        closed_logout += other.closed_logout;
+        closed_eof += other.closed_eof;
+        closed_malformed += other.closed_malformed;
+        closed_protocol += other.closed_protocol;
+        pauses += other.pauses;
+        paused_ns += other.paused_ns;
+        epoll_waits += other.epoll_waits;
+        epoll_ready += other.epoll_ready;
+        epoll_writable += other.epoll_writable;
+        recv_calls += other.recv_calls;
+        recv_empty += other.recv_empty;
+        recv_bytes += other.recv_bytes;
+        for (std::size_t i = 0; i < kRecvSizeBuckets; ++i) {
+            recv_size_log2[i] += other.recv_size_log2[i];
+        }
+        return *this;
+    }
 };
 
 class TcpGateway {

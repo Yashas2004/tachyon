@@ -75,6 +75,21 @@ struct PublisherStats {
     std::uint64_t send_errors = 0;           // peer gone
     std::uint64_t sessions_opened = 0;
     std::uint64_t sessions_closed = 0;
+
+    // Totals across shards (server.hpp): every counter is a plain sum.
+    PublisherStats& operator+=(const PublisherStats& other) noexcept {
+        reports += other.reports;
+        dropped += other.dropped;
+        sends += other.sends;
+        bytes_sent += other.bytes_sent;
+        would_block += other.would_block;
+        writable_wakeups += other.writable_wakeups;
+        slow_consumer_drops += other.slow_consumer_drops;
+        send_errors += other.send_errors;
+        sessions_opened += other.sessions_opened;
+        sessions_closed += other.sessions_closed;
+        return *this;
+    }
 };
 
 class ReportPublisher {
@@ -130,8 +145,15 @@ private:
     void open_session(const Control& control) noexcept;
     void close_session(const Control& control) noexcept;
 
-    // The session that owns `number`, or nullptr if it is closed or dropped.
+    // The session that owns `number`, or nullptr if it is closed or
+    // dropped, or if the number belongs to another shard's publisher.
     Session* route(std::uint16_t number) noexcept;
+    // Whether `number` is in this publisher's range (shared_state.hpp): with
+    // several shards, the other numbers' sessions and orders live elsewhere.
+    [[nodiscard]] bool owns(std::uint32_t number) const noexcept {
+        return number >= shared_.first_number() &&
+               number - shared_.first_number() < shared_.numbers();
+    }
     template <typename M>
     void emit(Session& session, M message) noexcept;
     void flush(Session& session) noexcept;

@@ -581,7 +581,7 @@ TEST(AllocationTest, ServerAllocatesNothingForAWholeSession) {
     net::ServerConfig config;
     const std::vector<int> cpus = pick_cpus(2);
     if (cpus.size() == 2) {
-        config.io_cpu = cpus[0];
+        config.io_cpus[0] = cpus[0];
         config.book_cpu = cpus[1];
     }
     net::Server server(config);

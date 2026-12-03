@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace tachyon::net::test {
@@ -104,6 +105,38 @@ TEST(ServerTest, DestructorStopsARunningServer) {
     // The listener is gone: a new connection is refused.
     TestClient client(port);
     EXPECT_FALSE(client.connected());
+}
+
+TEST(ServerTest, ShardCountAndNumberSpaceAreChecked) {
+    ServerConfig config;
+    config.max_sessions = 2;
+    config.book = BookConfig{0, 1000, 64};
+    config.shards = 3;  // not a power of two
+    EXPECT_THROW(Server{config}, std::invalid_argument);
+    config.shards = 16;  // more than kMaxShards
+    EXPECT_THROW(Server{config}, std::invalid_argument);
+    config.shards = 0;
+    EXPECT_THROW(Server{config}, std::invalid_argument);
+    config.shards = 2;
+    config.connection_numbers = 6;  // not a power of two: no shift and mask
+    EXPECT_THROW(Server{config}, std::invalid_argument);
+    config.shards = 4;
+    config.connection_numbers = 2;  // fewer numbers than shards
+    EXPECT_THROW(Server{config}, std::invalid_argument);
+}
+
+TEST(ServerTest, ShardsSplitTheNumbersAndShareOnePort) {
+    ServerConfig config;
+    config.max_sessions = 2;
+    config.book = BookConfig{0, 1000, 64};
+    config.shards = 4;
+    config.connection_numbers = 16;  // 4 per shard
+    const Server server(config);
+    EXPECT_EQ(server.shards(), 4U);
+    EXPECT_NE(server.port(), 0U);
+    for (std::uint16_t number = 0; number < 16; ++number) {
+        EXPECT_EQ(server.shard_of_number(number), number / 4U) << number;
+    }
 }
 
 }  // namespace
